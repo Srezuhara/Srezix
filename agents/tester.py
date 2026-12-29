@@ -38,6 +38,7 @@ from tools.file_writer import read_file, create_file
 from tools.repair_guard import accept_test_reply
 from tools.test_blame import classify_pytest_output
 from tools.code_executor import run_command, run_python
+from tools.sqlite_threads import allow_other_threads
 from tools.code_introspect import analyze_file
 from tools import sandbox
 import config
@@ -74,6 +75,15 @@ TEST_PRIORITY = {
 
 def _test_priority(path: str) -> int:
     return TEST_PRIORITY.get(Path(path).name.lower(), 10)
+
+
+def _share_connections(code: str) -> str:
+    """
+    A test that hands its own SQLite connection to the app through `TestClient`
+    needs the same flag the app does: the app runs on another thread. Without
+    it the suite fails on a correct app (`c5d82430`, 2026-12-29).
+    """
+    return allow_other_threads(code)[0] if "TestClient" in code else code
 
 
 def _is_already_a_test(file_path: str) -> bool:
@@ -804,7 +814,7 @@ Rules:
             result.skip_reason = "LLM returned empty"
             return result
 
-        create_file(test_path, test_code)
+        create_file(test_path, _share_connections(test_code))
 
         passed = 0
         failed = 0
@@ -822,7 +832,7 @@ Rules:
                     if fixed:
                         ok, why = accept_test_reply(test_code, fixed)
                         if ok:
-                            create_file(test_path, fixed)
+                            create_file(test_path, _share_connections(fixed))
                             test_code = fixed
                         else:
                             logger.warning(
@@ -883,7 +893,7 @@ Rules:
                     # in a new place, so the count may never go down.
                     ok, why = accept_test_reply(current, fixed)
                     if ok:
-                        create_file(test_path, fixed)
+                        create_file(test_path, _share_connections(fixed))
                     else:
                         logger.warning(f"  ⚠️  rejecting test fix: {why}")
                         break

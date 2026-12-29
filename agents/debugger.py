@@ -68,6 +68,9 @@ from tools.file_writer import read_file, create_file
 from tools.code_executor import run_python
 from tools.code_patcher import locate_block, splice, file_digest
 from tools.runtime_smoke import _parse_frames
+from tools.build_files import read_text_confined
+from tools.sqlite_threads import (
+    allow_other_threads, is_test_file, pins_connect_call, uses_fastapi)
 from tools.code_introspect import shadows_installed_package
 from tools.repair_guard import (
     accept_generated_fix,
@@ -1989,9 +1992,41 @@ Return ONLY the complete rewritten Python code. No markdown, no explanation."""
                 content = new
                 fixes.append("fixed 'from services.x import Y' → 'from services import Y'")
 
+        content, shared = self._share_sqlite_connections(file_path, content)
+        if shared:
+            fixes.append(f"{shared} SQLite connection(s) opened with "
+                         f"check_same_thread=False (FastAPI moves them between threads)")
+
         if content != original:
             create_file(file_path, content)
         return fixes
+
+    @staticmethod
+    def _share_sqlite_connections(file_path: str, content: str) -> tuple[str, int]:
+        """
+        Add `check_same_thread=False` where a FastAPI app needs it.
+
+        Here, and not once after generation, because every accepted LLM repair
+        passes through `_preflight_fix` too, and a repair has reintroduced this
+        before (row 2, 2026-09-10).
+        """
+        if "sqlite3" not in content or is_test_file(file_path):
+            return content, 0
+        fixed, count = allow_other_threads(content)
+        if not count:
+            return content, 0
+        root = Path(file_path).parts[0]
+        project = Path(config.OUTPUT_DIR) / root
+
+        sources = [content]
+        for path in sorted(project.rglob("*.py")):
+            if {"node_modules", ".venv", "venv", "site-packages"} & set(path.parts):
+                continue
+            text = read_text_confined(project, path, errors="ignore") or ""
+            if is_test_file(path.relative_to(project)) and pins_connect_call(text):
+                return content, 0
+            sources.append(text)
+        return (fixed, count) if uses_fastapi(sources) else (content, 0)
 
     def _retarget_models_package(self, content: str, models_dir: Path):
         """`from models import X` where `models` is a package, not a module.
