@@ -237,10 +237,18 @@ def new_code() -> str:
     return f"{secrets.randbelow(1_000_000):06d}"
 
 
+def _code_key() -> bytes:
+    """A key of its own, so a code's hash and a token never share one (HKDF)."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                info=b"srezix emailed codes v1").derive(secret_key().encode("utf-8"))
+
+
 def code_hash(user_id: str, purpose: str, code: str) -> str:
     """HMAC of the code, bound to its user and purpose."""
     msg = f"{user_id}:{purpose}:{code.strip()}".encode("utf-8")
-    return hmac.new(secret_key().encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return hmac.new(_code_key(), msg, hashlib.sha256).hexdigest()
 
 
 def code_matches(user_id: str, purpose: str, code: str, stored_hash: str) -> bool:

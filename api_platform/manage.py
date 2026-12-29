@@ -37,12 +37,18 @@ def _read_password(from_stdin: bool) -> str:
 def create_admin(email: str, password: str, claim_legacy: bool) -> str:
     db.initialize_db()
     existing = db.get_user_by_email(email)
-    if existing:
-        db.update_user(existing["id"], role="admin",
-                       email_verified_at=existing["email_verified_at"]
-                       or db.utcnow().isoformat())
+    if existing and existing["email_verified_at"]:
+        db.update_user(existing["id"], role="admin")
         user_id = existing["id"]
         message = f"Existing user {email} is now an admin."
+    elif existing:
+        # Nobody has proved they own this address, so whoever registered it may
+        # know the password. The operator's replaces it, and every session ends.
+        db.update_user(existing["id"], role="admin", password_hash=hash_password(password),
+                       email_verified_at=db.utcnow().isoformat())
+        db.bump_token_version(existing["id"])
+        user_id = existing["id"]
+        message = f"Existing user {email} is now an admin, with the password you just set."
     else:
         user = db.create_user(email, hash_password(password), role="admin")
         # The operator is at the keyboard; there is no inbox to prove.
@@ -79,7 +85,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "create-admin":
         password = ""
-        if not db.get_user_by_email(args.email):
+        known = db.get_user_by_email(args.email)
+        if not known or not known["email_verified_at"]:
             password = _read_password(args.password_stdin)
         try:
             print(create_admin(args.email, password, args.claim_legacy))
@@ -93,6 +100,10 @@ def main(argv: list[str] | None = None) -> int:
         user = db.get_user_by_email(args.email)
         if not user:
             print(f"No user with email {args.email}.", file=sys.stderr)
+            return 1
+        if not user["email_verified_at"]:
+            print(f"Refused: {args.email} has not verified its email. "
+                  f"Use create-admin, which sets a new password.", file=sys.stderr)
             return 1
         db.update_user(user["id"], role="admin")
         print(f"{args.email} is now an admin.")

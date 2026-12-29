@@ -10,6 +10,7 @@ from api_platform.runner import (
     DOWNLOADABLE_STATUSES,
 )
 from api_platform.database import get_project, get_build_progress, utcnow
+from api_platform.public_view import step_data
 from api_platform.deps import can_see, is_admin, project_for, require_admin, require_verified
 from api_platform import step_plan
 
@@ -94,7 +95,7 @@ async def get_job_status(build_id: str, user: dict = Depends(require_verified)):
                     "status": s["status"],
                     "at":     s["timestamp"],
                     # Phase 17: structured step payload (elapsed_seconds, error, traceback)
-                    "data":   s.get("data"),  # raw JSON string; frontend JSON.parses it
+                    "data":   step_data(s.get("data"), is_admin(user)),  # JSON string; frontend JSON.parses it
                 }
                 for s in steps
             ],
@@ -111,7 +112,7 @@ async def get_job_status(build_id: str, user: dict = Depends(require_verified)):
         "review_score": project.get("review_score"),
         "debug_score":  project.get("debug_score"),
         "test_score":   project.get("test_score"),
-        "output_path":  project.get("output_path"),
+        "output_path":  project.get("output_path") if is_admin(user) else None,
         # Phase 21: degraded/quota-paused completion metadata
         "completion_reason": project.get("completion_reason"),
         "progress_percent":  project.get("progress_percent"),

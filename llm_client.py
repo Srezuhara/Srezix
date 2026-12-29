@@ -720,7 +720,7 @@ def _current_key_id() -> str:
 def _key_label(st: _KeyState, key: str) -> str:
     """How a key appears in logs: the pool's last 8, as ever; a user key never."""
     if st.is_operator:
-        return f"...{key[-8:]}"
+        return f"...{key[-4:]}"
     return f"user-key#{st.key_id[:6]}"
 
 # ── Per-build token tracking ──────────────────────────────────────────────────
@@ -2024,7 +2024,7 @@ def _call_groq_legacy_unused(prompt: str, system: str, max_tokens: int, model: s
                         _record_per_minute_wait(key, wait_secs)
                         actual_wait = min(wait_secs, MAX_PER_MINUTE_WAIT) + 0.5
                         logger.info(
-                            f"⏳ Key ...{key[-8:]} rate-limited {actual_wait:.1f}s "
+                            f"⏳ Key ...{key[-4:]} rate-limited {actual_wait:.1f}s "
                             f"(per-minute on [{model}], retry {per_minute_retries+1}/"
                             f"{MAX_PER_MINUTE_RETRIES})"
                         )
@@ -2067,28 +2067,28 @@ def _call_groq_legacy_unused(prompt: str, system: str, max_tokens: int, model: s
                         break
                     else:
                         actual_wait = min(wait_secs, MAX_PER_MINUTE_WAIT) + 0.5
-                        logger.info(f"⏳ Key ...{key[-8:]} rate-limited {actual_wait:.1f}s")
+                        logger.info(f"⏳ Key ...{key[-4:]} rate-limited {actual_wait:.1f}s")
                         time.sleep(actual_wait)
                         per_minute_retries += 1
                         tried_keys.discard(key)
                         continue
                 logger.warning(
                     f"⚠️  Groq HTTP error ({e.response.status_code}) on key "
-                    f"...{key[-8:]}: {_error_body(e.response) or e}"
+                    f"...{key[-4:]}: {_error_body(e.response) or e}"
                 )
                 break
 
             except httpx.TimeoutException:
-                logger.warning(f"⚠️  Groq timeout on key ...{key[-8:]}, trying next")
+                logger.warning(f"⚠️  Groq timeout on key ...{key[-4:]}, trying next")
                 break
 
             except Exception as e:
-                logger.warning(f"⚠️  Groq unexpected error on key ...{key[-8:]}: {e}")
+                logger.warning(f"⚠️  Groq unexpected error on key ...{key[-4:]}: {e}")
                 break
 
         if per_minute_retries > MAX_PER_MINUTE_RETRIES:
             logger.warning(
-                f"⚠️  Key ...{key[-8:]} exceeded {MAX_PER_MINUTE_RETRIES} per-minute retries "
+                f"⚠️  Key ...{key[-4:]} exceeded {MAX_PER_MINUTE_RETRIES} per-minute retries "
                 f"on [{model}] — rotating"
             )
 

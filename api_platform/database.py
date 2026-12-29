@@ -892,6 +892,10 @@ def _public_query():
     """
     from sqlalchemy.orm import aliased
 
+    # A disabled account's projects leave the gallery with it. No owner row at
+    # all is an older build, which stays.
+    shown = func.coalesce(User.disabled, 0) == 0
+
     remix_lineage = aliased(ProjectLineage)
     remix_source = aliased(Project)
     version = aliased(Project)
@@ -924,13 +928,14 @@ def _public_query():
         )
         .join(Project, Project.build_id == ProjectLineage.published_build_id)
         .outerjoin(User, User.id == ProjectLineage.owner_id)
-        .where(ProjectLineage.visibility == PUBLIC)
+        .where(ProjectLineage.visibility == PUBLIC, shown)
     )
     count_q = (
         select(func.count())
         .select_from(ProjectLineage)
         .join(Project, Project.build_id == ProjectLineage.published_build_id)
-        .where(ProjectLineage.visibility == PUBLIC)
+        .outerjoin(User, User.id == ProjectLineage.owner_id)
+        .where(ProjectLineage.visibility == PUBLIC, shown)
     )
     return q, count_q, remix_count
 
@@ -1188,6 +1193,30 @@ def count_users(role: str | None = None) -> int:
         if role:
             q = q.where(User.role == role)
         return int(s.execute(q).scalar_one())
+
+
+def build_ids_for_owner(user_id: str) -> list[str]:
+    with session_scope() as s:
+        return list(s.execute(select(Project.build_id)
+                              .where(Project.owner_id == user_id)).scalars())
+
+
+def delete_unverified_users(older_than_hours: int) -> int:
+    """
+    Accounts whose address nobody ever proved. Never one with a build, an admin
+    role or a disabled flag: those were touched by someone.
+    """
+    cutoff = (utcnow() - timedelta(hours=older_than_hours)).isoformat()
+    with session_scope() as s:
+        ids = list(s.execute(
+            select(User.id).where(
+                User.email_verified_at.is_(None), User.created_at < cutoff,
+                User.role == "user", User.disabled == 0,
+                ~select(Project.build_id).where(Project.owner_id == User.id).exists())
+        ).scalars())
+    for user_id in ids:
+        delete_user(user_id)
+    return len(ids)
 
 
 def delete_user(user_id: str) -> list[dict]:

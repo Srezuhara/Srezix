@@ -207,7 +207,6 @@ async def root():
     """
     return {
         "service": "AI App Builder Platform",
-        "version": __version__,
         "status":  "running",
         "timestamp": utcnow().isoformat(),
         "endpoints": {"docs": "/docs", "health": "/health", "auth": "/auth"},
@@ -231,7 +230,8 @@ def _llm_status(ks: dict, rl: dict, provider: str) -> str:
 @app.get("/health", tags=["info"])
 async def health():
     """
-    Liveness, for anyone: up, which version, and one word for the LLM.
+    Liveness, for anyone: up, and one word for the LLM. The version, which
+    would tell a stranger which release to look up, is on /admin/health.
 
     Until Phase 28 this also returned every operator key's suffix and status,
     the rate-limit table and the day's token usage — to anyone who asked.
@@ -241,7 +241,6 @@ async def health():
     provider = getattr(config, "LLM_PROVIDER", "groq")
     return {
         "status": "healthy",
-        "version": __version__,
         "timestamp": utcnow().isoformat(),
         "llm": {"status": _llm_status(get_key_status(), get_rate_limit_status(), provider)},
     }

@@ -39,6 +39,7 @@ import logging
 import os
 import shutil
 import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -175,6 +176,33 @@ def drop_build_files(output_path: str | None) -> None:
 
 # ── The quota ─────────────────────────────────────────────────────────────────
 
+def drop_when_idle(build_ids: list[str], wait_seconds: int = 1800) -> None:
+    """Delete these builds' files once their workers have really stopped."""
+    if not build_ids:
+        return
+
+    def _wait():
+        from api_platform.runner import job_runner
+        deadline = time.monotonic() + wait_seconds
+        for build_id in build_ids:
+            while job_runner.is_active(build_id) and time.monotonic() < deadline:
+                time.sleep(2)
+            drop_build_files(find_build_dir(build_id))
+
+    threading.Thread(target=_wait, name="drop-when-idle", daemon=True).start()
+
+
+def unverified_account_hours() -> int:
+    """
+    Sign-ups never verified are deleted after this long. 0, the default, keeps
+    them: deleting accounts is the operator's decision to switch on.
+    """
+    try:
+        return max(0, int(os.getenv("UNVERIFIED_ACCOUNT_HOURS", "0")))
+    except ValueError:
+        return 0
+
+
 def over_quota(user_id: str | None) -> tuple[bool, int, int]:
     """(over, used_bytes, limit_bytes). An anonymous caller has no quota."""
     limit = disk_quota_bytes()
@@ -301,6 +329,11 @@ def sweep(older_than_days: int | None = None, statuses=None,
 
     drop_quarantined(older_than_days)
     db.delete_refresh_sessions()                    # expired ones only
+    hours = unverified_account_hours()
+    if hours:
+        gone = db.delete_unverified_users(hours)
+        if gone:
+            logger.info(f"🗂️  Retention: deleted {gone} account(s) that never verified")
     if deleted or errors:
         logger.info(f"🗂️  Retention: deleted {len(deleted)} build(s), "
                     f"{len(errors)} error(s)")

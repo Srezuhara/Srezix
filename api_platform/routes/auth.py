@@ -426,6 +426,15 @@ def register(request: Request, body: RegisterBody, tasks: BackgroundTasks):
         raise HTTPException(status_code=422, detail=str(e))
 
     existing = db.get_user_by_email(body.email)
+    if existing and not existing["email_verified_at"] and not existing["disabled"]:
+        # Nobody has proved they own this address yet. Keeping the first
+        # password would let a stranger register someone's address and then
+        # share the account once its owner verifies it.
+        db.update_user(existing["id"], password_hash=hash_password(body.password),
+                       display_name=(body.display_name or "").strip() or None)
+        db.bump_token_version(existing["id"])
+        _issue_code(tasks, existing, VERIFY)
+        return _ACCEPTED
     if existing:
         if _may_send_notice(existing["email"]):
             _send_in_background(tasks, existing["email"],
@@ -608,7 +617,7 @@ def delete_account(
     if not creds or not verify_password(body.password, creds["password_hash"]):
         raise HTTPException(status_code=401, detail="invalid_credentials")
 
-    from api_platform.retention import drop_build_files, forget_project_memory
+    from api_platform.retention import drop_build_files, drop_when_idle, forget_project_memory
     from api_platform.runner import job_runner
 
     # Phase 33: read what the deletion will need BEFORE the rows go. The vector
@@ -617,13 +626,19 @@ def delete_account(
     lineage_ids = db.lineage_ids_for_owner(user["id"])
     key_ids = [k["key_id"] for k in db.list_groq_keys(user["id"])]
 
+    # Cancelled BEFORE the rows go: `cancel_build` reads the row, so afterwards
+    # it answered `not_found` and the build ran on for a deleted account.
+    live = [b for b in db.build_ids_for_owner(user["id"]) if job_runner.is_active(b)]
+    for build_id in live:
+        try:
+            job_runner.cancel_build(build_id)
+        except Exception as e:
+            logger.warning(f"Could not cancel {build_id[:8]}: {e}")
     removed = db.delete_user(user["id"])
     for project in removed:
-        try:
-            job_runner.cancel_build(project["build_id"])
-        except Exception:
-            pass
         drop_build_files(project.get("output_path"))
+    # A cancel is read between steps, so a worker may still write a few files.
+    drop_when_idle(live)
 
     # The embeddings of everything they built. A collection that still answers
     # queries about a deleted account's source code makes "account deleted"

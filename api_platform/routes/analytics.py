@@ -11,6 +11,8 @@ Changes vs Phase 17.1:
 """
 
 import logging
+import threading
+import time
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -20,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from api_platform import database as db
 from api_platform.deps import is_admin, project_for, require_admin, require_key, require_verified
-from api_platform.ratelimit import queue_work_limit
+from api_platform.ratelimit import browse_limit, per_visitor, queue_work_limit
 from tools.refine_base import RefineBaseError
 
 logger = logging.getLogger(__name__)
@@ -107,17 +109,30 @@ async def get_platform_stats(
     return _stats_for(_rows_for(user, scope))
 
 
+_public_stats: tuple[float, dict] | None = None
+_public_stats_lock = threading.Lock()
+PUBLIC_STATS_SECONDS = 60
+
+
 @router.get("/stats/public")
-async def get_public_stats():
+@per_visitor(browse_limit)
+def get_public_stats(request: Request):
     """
     Platform-wide aggregates for the public landing page. No login.
 
     Counts and rates only: no prompt, build id, owner or token figure leaves
     through here, so nothing any one user built can be read off it.
     """
-    stats = _stats_for(db.list_projects(limit=10_000))
-    stats.pop("token_usage", None)
-    return stats
+    # Anyone can call this and it reads every build, so it is worked out at
+    # most once a minute however many ask.
+    global _public_stats
+    with _public_stats_lock:
+        if _public_stats and time.monotonic() - _public_stats[0] < PUBLIC_STATS_SECONDS:
+            return _public_stats[1]
+        stats = _stats_for(db.list_projects(limit=10_000))
+        stats.pop("token_usage", None)
+        _public_stats = (time.monotonic(), stats)
+        return stats
 
 
 def _stats_for(rows: list[dict]) -> dict:

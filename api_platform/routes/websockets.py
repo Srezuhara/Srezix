@@ -10,9 +10,11 @@ WS /ws/jobs/{build_id}
 import asyncio
 import json
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 
-from api_platform.database import get_project, get_build_progress
-from api_platform.deps import can_see, user_from_access_token
+from api_platform.database import get_project, get_build_progress, get_user
+from api_platform.deps import can_see, is_admin, user_from_access_token
+from api_platform.public_view import step_data
 from api_platform.runner import TERMINAL_STATUSES
 
 # Phase 28: a browser cannot put an Authorization header on a WebSocket, so the
@@ -37,6 +39,12 @@ router = APIRouter(tags=["websocket"])
 # In-memory subscriber registry: build_id → list of (queue, loop)
 # Populated by runner.py via notify_subscribers()
 _subscribers: dict[str, list[tuple[asyncio.Queue, asyncio.AbstractEventLoop]]] = {}
+
+#: Open sockets per account. A person has a few tabs; a script has thousands,
+#: and each one polls the database twice a second. Touched only on the event loop.
+MAX_SOCKETS_PER_USER = 5
+_open_sockets: dict[str, int] = {}
+SESSION_CHECK_SECONDS = 5
 
 POLL_INTERVAL = 0.5    # seconds between DB polls for progress
 #: Close after N seconds without progress, but ONLY for a build no worker in
@@ -106,15 +114,41 @@ async def websocket_progress(websocket: WebSocket, build_id: str):
       "data": {...}        # optional extra
     }
     """
-    user = _ws_user(websocket)
+    user = await run_in_threadpool(_ws_user, websocket)
+    if user is not None and _open_sockets.get(user["id"], 0) >= MAX_SOCKETS_PER_USER:
+        # The page falls back to polling, so nothing is lost but the push.
+        await websocket.close(code=4429)
+        return
     if user is None:
         # Refused at the handshake: nothing is sent, not even "not found".
         await websocket.close(code=4401)
         return
+    _open_sockets[user["id"]] = _open_sockets.get(user["id"], 0) + 1
+    try:
+        await _stream(websocket, build_id, user)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        left = _open_sockets.get(user["id"], 1) - 1
+        if left > 0:
+            _open_sockets[user["id"]] = left
+        else:
+            _open_sockets.pop(user["id"], None)
+
+
+def _still_signed_in(user: dict) -> bool:
+    """False once the account was disabled, deleted, reset or signed out."""
+    now = get_user(user["id"])
+    return bool(now) and not now["disabled"] \
+        and int(now["token_version"]) == int(user["token_version"])
+
+
+async def _stream(websocket: WebSocket, build_id: str, user: dict):
+    admin = is_admin(user)
     await websocket.accept(subprotocol=WS_AUTH_PROTOCOL)
 
     # Missing and someone-else's look identical, as on every HTTP route.
-    project = get_project(build_id)
+    project = await run_in_threadpool(get_project, build_id)
     if not can_see(project, user):
         await websocket.send_json({
             "type": "error",
@@ -126,7 +160,7 @@ async def websocket_progress(websocket: WebSocket, build_id: str):
 
     # If already finished, send history and close
     if project["status"] in TERMINAL_STATUSES:
-        await _send_full_history(websocket, build_id, project)
+        await _send_full_history(websocket, build_id, project, admin)
         await websocket.send_json({
             "type": "complete",
             "build_id": build_id,
@@ -141,25 +175,29 @@ async def websocket_progress(websocket: WebSocket, build_id: str):
     loop = asyncio.get_running_loop()
     _subscribers.setdefault(build_id, []).append((queue, loop))
 
-    # Send history so far immediately on connect
-    await _send_full_history(websocket, build_id, project)
-
     silence_seconds = 0
     open_seconds = 0.0
 
     try:
+        # Send history so far immediately on connect
+        await _send_full_history(websocket, build_id, project, admin)
         while True:
             # Drain any events from runner
             try:
                 while True:
-                    event = queue.get_nowait()
+                    event = _for_viewer(queue.get_nowait(), admin)
                     await websocket.send_json(event)
                     silence_seconds = 0
             except asyncio.QueueEmpty:
                 pass
 
+            if open_seconds % SESSION_CHECK_SECONDS < POLL_INTERVAL \
+                    and not await run_in_threadpool(_still_signed_in, user):
+                await websocket.close(code=4401)
+                return
+
             # Poll DB for status change
-            project = get_project(build_id)
+            project = await run_in_threadpool(get_project, build_id)
             if not project:
                 await websocket.send_json({"type": "error", "message": "Project disappeared"})
                 break
@@ -168,7 +206,7 @@ async def websocket_progress(websocket: WebSocket, build_id: str):
                 # Drain any final queued events
                 try:
                     while True:
-                        event = queue.get_nowait()
+                        event = _for_viewer(queue.get_nowait(), admin)
                         await websocket.send_json(event)
                 except asyncio.QueueEmpty:
                     pass
@@ -209,7 +247,13 @@ async def websocket_progress(websocket: WebSocket, build_id: str):
     await websocket.close()
 
 
-async def _send_full_history(websocket: WebSocket, build_id: str, project: dict):
+def _for_viewer(event: dict, admin: bool) -> dict:
+    # A copy: every socket watching this build is handed the same dict.
+    return {**event, "data": step_data(event["data"], admin)} if "data" in event else event
+
+
+async def _send_full_history(websocket: WebSocket, build_id: str, project: dict,
+                             admin: bool = False):
     """Send all progress steps recorded so far."""
     await websocket.send_json({
         "type": "status_change",
@@ -219,7 +263,7 @@ async def _send_full_history(websocket: WebSocket, build_id: str, project: dict)
         "app_type": project.get("app_type"),
     })
 
-    steps = get_build_progress(build_id)
+    steps = await run_in_threadpool(get_build_progress, build_id)
     for step in steps:
         await websocket.send_json({
             "type": "progress",
@@ -233,5 +277,5 @@ async def _send_full_history(websocket: WebSocket, build_id: str, project: dict)
             # planned"): the history carried none, and the REST poll that
             # would have filled them in is cancelled once the socket reports
             # the build finished.
-            "data": step.get("data"),
+            "data": step_data(step.get("data"), admin),
         })

@@ -21,6 +21,7 @@ from api_platform.database import (
 )
 from tools.refine_base import RefineBaseError
 from api_platform.deps import is_admin, project_for, require_key, require_verified
+from api_platform.public_view import SERVER_ERROR, project_view, step_data
 from api_platform.database import get_project
 
 
@@ -95,7 +96,7 @@ async def create_project(request: Request, body: BuildRequest,
                             headers=e.headers or None)
     except Exception as e:
         logger.error(f"❌ Failed to start build: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=SERVER_ERROR)
 
 
 @router.post("/{build_id}/refine", status_code=202)
@@ -118,6 +119,11 @@ async def refine_project(
     discover, copy or refine another account's project.
     """
     project = project_for(build_id, user)
+    # An admin may LOOK at every build. A refine adds a version to the owner's
+    # project and spends the caller's key, so it stays with the owner.
+    if project.get("owner_id") not in (None, user["id"]):
+        raise HTTPException(status_code=403,
+                            detail="Only the owner can refine this project.")
 
     if project["status"] in ("queued", "running"):
         raise HTTPException(
@@ -145,7 +151,7 @@ async def refine_project(
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         logger.error(f"❌ Failed to start refine of {build_id[:8]}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=SERVER_ERROR)
 
     logger.info(
         f"♻️  Refine {new_build_id[:8]} queued from {build_id[:8]}: "
@@ -225,11 +231,11 @@ async def list_all_projects(
             "total": total,
             "limit": limit,
             "offset": offset,
-            "projects": projects,
+            "projects": [project_view(p, is_admin(user)) for p in projects],
         }
     except Exception as e:
         logger.error(f"❌ Failed to list projects: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=SERVER_ERROR)
 
 
 @router.get("/{build_id}")
@@ -250,7 +256,7 @@ async def get_project_detail(build_id: str, user: dict = Depends(require_verifie
             "name":      s["step_name"],
             "status":    s["status"],
             "timestamp": s["timestamp"],
-            "data":      s.get("data"),   # raw JSON string; frontend parses it
+            "data":      step_data(s.get("data"), is_admin(user)),   # JSON string; frontend parses it
         }
         for s in progress
     ]
@@ -262,7 +268,7 @@ async def get_project_detail(build_id: str, user: dict = Depends(require_verifie
     project["record"], project["badges"] = badges_from_record(
         project.get("verification"))
 
-    return project
+    return project_view(project, is_admin(user))
 
 
 @router.delete("/{build_id}")
