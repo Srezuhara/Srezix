@@ -193,6 +193,7 @@ def _import_one(pkg: Path, findings: list[str]) -> dict:
             [sys.executable, probe_path],
             capture_output=True, text=True, timeout=IMPORT_TIMEOUT,
             cwd=root_dir, env_extra={"PYTHONPATH": root_dir},
+            scratch=[probe_path],
         )
         raw = proc.stdout or ""
         marker = "<<<PKG_JSON>>>"

@@ -43,17 +43,21 @@ it (Phase 34).
 container of `aiautonomous-sandbox`
 (docker/sandbox/Dockerfile):
 
-  * no network unless the caller asks for it (`network=True`, which only
-    package installs do); no capabilities; no privilege escalation; a
+  * no network, ever: packages are fetched by `install_packages` and
+    `npm_install`, in containers that hold nothing from any build and run
+    nothing a build wrote; no capabilities; no privilege escalation; a
     read-only root filesystem with a small /tmp; memory, CPU and process
     limits; killed, not just abandoned, when the timeout expires;
-  * only what the call references is mounted — that build's own folder, and
-    the specific temp directory or file the harness made for it. Never the
+  * only what the CALLER names is mounted (`project`, `cwd`, `scratch`) — that
+    build's own folder, and the specific temp directory or file the harness
+    made for it. A path merely mentioned in the arguments earns nothing: they
+    can carry text a generated program printed. Never the
     repository, never `.env`, never another build, never a whole temp root;
   * each build gets its OWN Python environment (a Docker volume), installed
     from its own requirements.txt, and a package the Debugger installs
     mid-build lands there — not in the platform's venv, where one build's
-    installs used to decide whether the next build's imports passed.
+    installs used to decide whether the next build's imports passed. Generated
+    code gets it READ-ONLY, so it cannot plant something a later call runs.
 
 Host paths are rewritten on the way in. On Windows the container cannot use
 `C:\\...`, so each mount gets a container path under /work and every
@@ -306,6 +310,7 @@ def run(
     network: bool = False,
     project: str | os.PathLike | None = None,
     image: str | None = None,
+    scratch: Sequence[str | os.PathLike] = (),
     **kwargs,
 ) -> subprocess.CompletedProcess:
     """
@@ -318,9 +323,12 @@ def run(
     Raises `subprocess.TimeoutExpired` exactly as `subprocess.run` does, so
     existing handlers keep working.
 
-    `network` and `project` matter to the docker backend only:
-      * network — give this call network access. Package installs need it;
-        nothing that RUNS generated code does.
+    `network`, `project`, `image` and `scratch` matter to the docker backend:
+      * network — REFUSED there. The build is mounted in these containers, so
+        one with a network is generated code online. Use `install_packages`
+        or `npm_install`.
+      * scratch — temp files or folders the harness made that the call needs
+        besides `cwd`. Paths in `args` are translated, never mounted.
       * project — the build this call belongs to, when no path in the call
         says so (a temp copy of the project, a `pip install <name>`). It picks
         which per-build Python environment the call uses.
@@ -339,6 +347,7 @@ def run(
         return _docker_run(
             args, timeout=timeout, cwd=cwd, env_extra=dict(env_extra or {}),
             shell=shell, network=network, project=project, image=image,
+            scratch=scratch,
             **kwargs,
         )
     return subprocess.run(
@@ -565,14 +574,22 @@ def _candidates(strings: list[str]) -> list[Path]:
     return found
 
 
-def _plan(strings: list[str], cwd, project) -> _Plan:
+def _plan(strings: list[str], cwd, project, scratch=()) -> _Plan:
     """
-    Mount only what the call references, from only two regions:
+    Mount only what the CALLER names — `project`, `cwd` and `scratch` — from
+    only two regions:
 
       * a build's folder under OUTPUT_DIR (the whole build, read-write — the
         probes write their scratch files and databases into it);
       * a specific directory or file under the system temp dir, which is where
         the harness puts its throwaway copies — never the temp root itself.
+
+    `strings` (the arguments and environment values) used to earn mounts too.
+    They can hold text a generated program printed, so an error message naming
+    another build got that build mounted read-write (security scan 2026-12-29).
+    They are only looked at now to log a path that will not exist inside.
+    Names starting with a dot (`.project_memory`, `.quarantine`) are the
+    platform's own and are never mounted.
 
     Anything else a call mentions — the repository, `.env`, the platform's
     venv, a home directory — is never mounted, and stays an untranslated host
@@ -584,17 +601,13 @@ def _plan(strings: list[str], cwd, project) -> _Plan:
     plan = _Plan()
     plan.map(out, _container_path(out, "/work/out"))
 
-    paths = list(_candidates(strings))
-    if cwd is not None:
-        paths.insert(0, Path(cwd).resolve())
-    if project is not None:
-        paths.append(Path(project).resolve())
+    paths = [Path(p).resolve() for p in (cwd, *scratch, project) if p is not None]
 
     temp_mounts: list[Path] = []
     for p in paths:
         if _inside(p, out):
             rel = Path(os.path.relpath(p, out))
-            if rel.parts and rel.parts[0] not in (".", ".."):
+            if rel.parts and not rel.parts[0].startswith("."):
                 root = out / rel.parts[0]
                 if root.is_dir() and all(_key(str(root)) != _key(str(r)) for r in plan.projects):
                     plan.projects.append(root)
@@ -607,6 +620,8 @@ def _plan(strings: list[str], cwd, project) -> _Plan:
             # directory onto itself (a no-op anywhere else) got EROFS, a
             # verified build read as failed. Still never the temp root.
             top = tmp / Path(os.path.relpath(p, tmp)).parts[0]
+            if top.name.startswith("."):
+                continue
             if top.exists() and not any(_inside(top, m) for m in temp_mounts):
                 temp_mounts = [m for m in temp_mounts if not _inside(m, top)] + [top]
 
@@ -618,6 +633,12 @@ def _plan(strings: list[str], cwd, project) -> _Plan:
         cont = _container_path(m, f"/work/t{i}" if m.is_dir() else f"/work/f{i}/{m.name}")
         plan.mounts.append((m, cont, False))
         plan.map(m, cont)
+    for p in _candidates(strings):
+        if ((_inside(p, out) or _inside(p, tmp))
+                and _key(str(p)) not in (_key(str(out)), _key(str(tmp)))
+                and not any(_inside(p, host) for host, _c, _r in plan.mounts)):
+            logger.warning(f"🔒 {str(p)[:200]} is named by a sandbox call but was "
+                           "not passed as project, cwd or scratch: not mounted")
     return plan
 
 
@@ -659,34 +680,274 @@ def _requirements(root: Path) -> list[Path]:
             if p.is_file()]
 
 
-# Runs inside the setup container. A requirements file with one unresolvable
-# line (a hallucinated package, an impossible pin) makes `pip install -r` fail
-# as a whole; the pipeline has always installed what it can and let the
-# Debugger see the rest as a missing import, so this installs line by line
-# when the whole-file install fails, and records what could not be installed.
+# ── Installing packages ──────────────────────────────────────────────────────
 #
-# Security review 2026-12-15 (F4): the container gets REQUIREMENTS, not files.
-# `tools/requirements_filter` has already dropped every URL, path and option
-# line on the host, and pip runs with `PIP_SAFE_FLAGS` (wheels only, PyPI
-# only), so nothing the model wrote can point pip at another server or run a
-# `setup.py` while the network is on. argv: digest, n_flags, flags..., reqs...
-_SETUP_SCRIPT = r"""
-import json, os, subprocess, sys
-digest, n = sys.argv[1], int(sys.argv[2])
-flags, reqs = sys.argv[3:3 + n], sys.argv[3 + n:]
+# Two containers, so that nothing a build could have written ever runs with a
+# network (security scan 2026-12-29: a `venv/bin/npm` planted by one run was
+# executed, online, by the next install):
+#
+#   1. DOWNLOAD — network on, no build folder. The IMAGE's own pip (`-I`, no
+#      user or environment config) saves wheels into /env/.wheels. Nothing in
+#      /env is executed.
+#   2. INSTALL — no network. The build's venv installs from those files.
+#
+# Requirements arrive as arguments, already filtered on the host
+# (`tools/requirements_filter`: no URL, path or option line), and
+# `PIP_SAFE_FLAGS` allows wheels from PyPI only, so no `setup.py` runs either.
+#
+# One unresolvable line (a hallucinated package, an impossible pin) fails a
+# whole-set install; the pipeline has always installed what it can and let the
+# Debugger see the rest as a missing import, so both steps fall back to line by
+# line, and the install step reports what could not be installed.
+#
+# `/env/.v2`: environments made before generated code lost write access to them
+# cannot be trusted, so they are emptied once and rebuilt.
+_PRELUDE = r"""
+import json, os, shutil, subprocess, sys
+def drop(p):
+    if os.path.isdir(p) and not os.path.islink(p):
+        shutil.rmtree(p)
+    elif os.path.lexists(p):
+        os.unlink(p)
+if not os.path.exists("/env/.v2"):
+    for name in os.listdir("/env"):
+        drop("/env/" + name)
+    open("/env/.v2", "w").close()
+wheels = "/env/.wheels"
+"""
+
+# argv: n_flags, flags..., reqs...
+_DOWNLOAD_SCRIPT = _PRELUDE + r"""
+n = int(sys.argv[1])
+flags, reqs = sys.argv[2:2 + n], sys.argv[2 + n:]
+drop(wheels)
+os.mkdir(wheels)
+pip = [sys.executable, "-I", "-m", "pip", "--isolated", "download",
+       "--disable-pip-version-check", "--no-cache-dir", "-q", "-d", wheels, *flags]
+if reqs and subprocess.run(pip + reqs).returncode != 0:
+    for line in reqs:
+        subprocess.run(pip + [line])
+print("SANDBOX-WHEELS-READY")
+"""
+
+# argv: digest ('' = leave the ready marker alone), reqs...
+_SETUP_SCRIPT = _PRELUDE + r"""
+digest, reqs = sys.argv[1], sys.argv[2:]
 venv = "/env/venv"
 if not os.path.exists(venv + "/bin/python"):
     subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", venv], check=True)
-pip = [venv + "/bin/python", "-m", "pip", "install", "--disable-pip-version-check", "-q", *flags]
+pip = [venv + "/bin/python", "-m", "pip", "--isolated", "install",
+       "--disable-pip-version-check", "--no-cache-dir", "-q", "--no-input",
+       "--no-index", "--only-binary=:all:"]
+if os.path.isdir(wheels):
+    pip += ["--find-links", wheels]
 failed = []
 if reqs and subprocess.run(pip + reqs).returncode != 0:
     for line in reqs:
-        if subprocess.run(pip + [line]).returncode != 0:
+        if len(reqs) == 1 or subprocess.run(pip + [line]).returncode != 0:
             failed.append(line)
-json.dump({"failed": failed}, open("/env/.install_report.json", "w"))
-open("/env/.ready", "w").write(digest)
+drop(wheels)
+if digest:
+    json.dump({"failed": failed}, open("/env/.install_report.json", "w"))
+    open("/env/.ready", "w").write(digest)
 print("SANDBOX-ENV-READY", json.dumps(failed))
 """
+
+
+def _platform_container(step: str, argv: list[str], *, mounts: list[str],
+                        network: bool, timeout: float, what: str,
+                        env: Mapping[str, str] | None = None,
+                        workdir: str | None = None) -> subprocess.CompletedProcess:
+    """Run one of THIS module's own scripts in a limited, named container."""
+    name = f"aia-env-{step}-{uuid.uuid4().hex[:8]}"
+    cmd = ["run", "--rm", *_runtime_args(), "--name", name, "--label", _LABEL,
+           "--init", *_limits(), "--network", "bridge" if network else "none"]
+    for m in mounts:
+        cmd += ["--mount", m]
+    if workdir:
+        cmd += ["-w", workdir]
+    for k, v in {"HOME": "/tmp", "PIP_CONFIG_FILE": "/dev/null", **(env or {})}.items():
+        cmd += ["-e", f"{k}={v}"]
+    try:
+        return _docker([*cmd, IMAGE, *argv], timeout=timeout)
+    except BaseException as e:
+        # Killing the CLI leaves the container installing packages, with the
+        # network on, for as long as it likes. Stop it, and turn a timeout into
+        # SandboxError so the verifier reports `not_run` rather than a raw
+        # TimeoutExpired escaping the harness.
+        try:
+            _docker(["kill", name], timeout=30)
+        except Exception:
+            pass
+        if isinstance(e, subprocess.TimeoutExpired):
+            raise SandboxError(f"{what} timed out") from e
+        raise
+
+
+def _install(vol: str, label: str, reqs: list[str], *, digest: str,
+             timeout: float, download: bool = True) -> tuple[list[str], str]:
+    """Download then install `reqs` into `vol`: `(failed, what pip said)`."""
+    from tools.requirements_filter import PIP_SAFE_FLAGS
+    what = f"preparing the environment for {label}"
+    mounts = [f"type=volume,source={vol},target=/env"]
+    said = ""
+    if reqs and download:
+        got = _platform_container(
+            "fetch", [_BASE_PYTHON, "-I", "-c", _DOWNLOAD_SCRIPT,
+                      str(len(PIP_SAFE_FLAGS)), *PIP_SAFE_FLAGS, *reqs],
+            mounts=mounts, network=True, timeout=timeout, what=what)
+        said = got.stderr or ""
+        # Not fatal here: what is missing fails in the install step, by name.
+        if got.returncode != 0:
+            logger.warning(f"🐳 {label}: downloading packages failed: {said[-300:]}")
+    setup = _platform_container(
+        "setup", [_BASE_PYTHON, "-I", "-c", _SETUP_SCRIPT, digest, *reqs],
+        mounts=mounts, network=False, timeout=timeout, what=what)
+    if "SANDBOX-ENV-READY" not in (setup.stdout or ""):
+        raise SandboxError(f"could not prepare the environment for {label}: "
+                           f"{(setup.stderr or setup.stdout or '')[-600:]}")
+    try:
+        failed = json.loads(setup.stdout.split("SANDBOX-ENV-READY", 1)[1].strip() or "[]")
+    except ValueError:
+        failed = list(reqs)
+    return failed, said + (setup.stderr or "")
+
+
+def install_packages(project: str | os.PathLike, reqs: Sequence[str], *,
+                     timeout: float = 300) -> subprocess.CompletedProcess:
+    """
+    Add packages to a build's own environment (docker backend).
+
+    The way to install on Docker: `run()` has no network there. Every entry
+    must already have passed `requirements_filter` or `_SAFE_REQUIREMENT`.
+    """
+    wanted = [str(r) for r in reqs]
+    if any(not r or r.startswith("-") for r in wanted):
+        raise SandboxError("an option is not a package requirement")
+    root = _build_root(project)
+    vol = ensure_env(root)
+    with _env_locks[vol]:
+        # Usually everything is already there; ask without a network first.
+        failed, said = _install(vol, root.name, wanted, digest="",
+                                timeout=timeout, download=False)
+        if failed:
+            failed, said = _install(vol, root.name, wanted, digest="", timeout=timeout)
+    return subprocess.CompletedProcess(["pip", "install", *wanted],
+                                       1 if failed else 0, "", said if failed else "")
+
+
+_NPM_REGISTRY = "https://registry.npmjs.org/"
+_NPM_ADD = re.compile(r"(?:@[a-z0-9][\w.~-]*/)?[a-z0-9][\w.~-]*(?:@[\w.^~<>=*-]+)?",
+                      re.IGNORECASE)
+_NPM_FLAGS = frozenset({"--legacy-peer-deps", "--force"})
+#: argv is how the manifest travels, and Windows caps a command line at 32K.
+_MAX_MANIFEST = 20_000
+
+# $1 = the manifest; the rest are npm's arguments.
+_NPM_FETCH_SCRIPT = (
+    'set -e; cd /home/node; mkdir -p app; cd app; printf %s "$1" > package.json; '
+    'shift; npm install "$@" >&2; echo SANDBOX-NPM-READY; cat package.json')
+_NPM_COPY_SCRIPT = (
+    'set -e; rm -rf node_modules package-lock.json; '
+    '[ ! -d /fetched/app/node_modules ] || cp -a /fetched/app/node_modules node_modules; '
+    '[ ! -f /fetched/app/package-lock.json ] || cp /fetched/app/package-lock.json .')
+
+
+def npm_install(frontend_dir: str | os.PathLike, packages: Sequence[str] = (), *,
+                dev: bool = False, flags: Sequence[str] = (),
+                timeout: float = 300) -> subprocess.CompletedProcess:
+    """
+    `npm install` for a build's frontend (docker backend).
+
+    npm reads far more than package.json from the folder it runs in: a
+    generated `.npmrc` can name the program npm uses as `git`, which then runs
+    with the network on whatever `--ignore-scripts` says. So npm never sees the
+    build. It runs in an empty folder on a throwaway volume, given only the
+    registry dependencies of package.json (`filter_package_json`), and a second
+    container with no network copies `node_modules` into the build.
+    """
+    from tools.build_files import read_text_confined
+    from tools.requirements_filter import NPM_SAFE_FLAGS, filter_package_json
+
+    bad = [p for p in packages if not _NPM_ADD.fullmatch(p)]
+    bad += [f for f in flags if f not in _NPM_FLAGS]
+    if bad:
+        raise SandboxError(f"not an npm registry package: {bad[0][:80]!r}")
+    front = Path(frontend_dir).resolve()
+    root = _build_root(front)
+    text = read_text_confined(front, front / "package.json")
+    if text is None:
+        text = "{}"
+    manifest, dropped = filter_package_json(text)
+    if dropped:
+        logger.warning(f"🐳 {root.name}: left out of npm install: {'; '.join(dropped[:3])}")
+    body = json.dumps(manifest)
+    if len(body) > _MAX_MANIFEST:
+        raise SandboxError("package.json is too large to install from")
+    plan = _plan([], front, None)
+    where = plan.container_for(str(front))
+    if not plan.mounts or where is None:
+        raise SandboxError(f"{front} is not inside a build")
+
+    ensure_image()
+    _runtime_args()
+    what = f"installing npm packages for {root.name}"
+    vol = f"aia-npm-{uuid.uuid4().hex[:12]}"
+    made = _docker(["volume", "create", "--label", "aiautonomous.npm=1", vol], timeout=30)
+    if made.returncode != 0:
+        raise SandboxError(f"{what}: {(made.stderr or '')[-300:]}")
+    try:
+        args = [*packages, *(["--save-dev"] if dev and packages else []), *flags,
+                *NPM_SAFE_FLAGS, "--no-audit", "--no-fund", "--silent",
+                f"--registry={_NPM_REGISTRY}"]
+        # Mounted over the image's own /home/node, so the volume starts out
+        # owned by the user npm runs as.
+        got = _platform_container(
+            "npm", ["sh", "-c", _NPM_FETCH_SCRIPT, "sh", body, *args],
+            mounts=[f"type=volume,source={vol},target=/home/node"],
+            network=True, timeout=timeout, what=what,
+            env={"HOME": "/home/node", "npm_config_userconfig": "/dev/null"})
+        if got.returncode != 0 or "SANDBOX-NPM-READY" not in (got.stdout or ""):
+            return subprocess.CompletedProcess(
+                ["npm"], got.returncode or 1, "", got.stderr or "npm failed")
+        copied = _platform_container(
+            "copy", ["sh", "-c", _NPM_COPY_SCRIPT],
+            mounts=[f"type=volume,source={vol},target=/fetched,readonly",
+                    *(f"type=bind,source={h},target={c}" for h, c, _r in plan.mounts)],
+            network=False, timeout=timeout, what=what, workdir=where)
+        if copied.returncode != 0:
+            return subprocess.CompletedProcess(
+                ["npm"], copied.returncode, "", copied.stderr or "")
+        if packages:
+            _record_npm_packages(
+                front, text, json.loads(got.stdout.split("SANDBOX-NPM-READY", 1)[1]),
+                packages, "devDependencies" if dev else "dependencies")
+        return subprocess.CompletedProcess(["npm"], 0, "", got.stderr or "")
+    finally:
+        try:
+            _docker(["volume", "rm", "-f", vol], timeout=60)
+        except Exception as e:
+            logger.warning(f"could not remove {vol}: {e}")
+
+
+def _record_npm_packages(front: Path, text: str, installed: dict,
+                         packages: Sequence[str], section: str) -> None:
+    """Write what `npm install <packages>` added into the build's package.json."""
+    from tools.build_files import confined, write_text_nofollow
+    try:
+        pkg = json.loads(text)
+        if not isinstance(pkg, dict):
+            return
+    except ValueError:
+        return
+    if not isinstance(pkg.get(section), dict):
+        pkg[section] = {}
+    for spec in packages:
+        name = spec[0] + spec[1:].split("@", 1)[0]
+        if name in installed.get(section, {}):
+            pkg[section][name] = installed[section][name]
+    write_text_nofollow(confined(front, "package.json"),
+                        json.dumps(pkg, indent=2, ensure_ascii=False) + "\n", root=front)
 
 
 def ensure_env(project_root: str | os.PathLike) -> str:
@@ -704,10 +965,12 @@ def ensure_env(project_root: str | os.PathLike) -> str:
     _runtime_args()
     root = _build_root(project_root)
     vol = env_volume_name(root)
+    from tools.build_files import read_text_confined
     reqs = _requirements(root)
     digest = hashlib.sha256(
-        (IMAGE + "\0" + "\0".join(p.read_text(encoding="utf-8", errors="ignore")
-                                  for p in reqs)).encode("utf-8")
+        (IMAGE + "\0v2\0" + "\0".join(
+            read_text_confined(root, p, errors="ignore") or "" for p in reqs)
+         ).encode("utf-8")
     ).hexdigest()
 
     with _env_locks_guard:
@@ -730,42 +993,17 @@ def ensure_env(project_root: str | os.PathLike) -> str:
             _env_ready[vol] = digest
             return vol
 
-        from tools.requirements_filter import PIP_SAFE_FLAGS, filter_files
+        from tools.requirements_filter import filter_files
         wanted, refused = filter_files(reqs)
         if refused:
             logger.warning(f"🐳 {root.name}: refused {len(refused)} requirement "
                            f"line(s) before installing: {'; '.join(refused[:3])}")
         logger.info(f"🐳 Preparing the environment for {root.name} "
                     f"({len(reqs)} requirements file(s), {len(wanted)} package(s)) …")
-        setup_name = f"aia-env-setup-{uuid.uuid4().hex[:8]}"
-        try:
-            setup = _docker(
-                ["run", "--rm", *_runtime_args(), "--name", setup_name,
-                 "--label", _LABEL, "--init", *_limits(), "--network", "bridge",
-                 "--mount", f"type=volume,source={vol},target=/env",
-                 "-e", "HOME=/tmp", "-e", "PIP_DISABLE_PIP_VERSION_CHECK=1",
-                 IMAGE, _BASE_PYTHON, "-c", _SETUP_SCRIPT, digest,
-                 str(len(PIP_SAFE_FLAGS)), *PIP_SAFE_FLAGS, *wanted],
-                timeout=float(os.getenv("SANDBOX_ENV_TIMEOUT", "1200")),
-            )
-        except BaseException as e:
-            # Killing the CLI leaves the container installing packages, with
-            # the network on, for as long as pip likes. Stop it, and turn a
-            # timeout into SandboxError so the verifier reports `not_run`
-            # rather than a raw TimeoutExpired escaping the harness.
-            try:
-                _docker(["kill", setup_name], timeout=30)
-            except Exception:
-                pass
-            if isinstance(e, subprocess.TimeoutExpired):
-                raise SandboxError(
-                    f"preparing the environment for {root.name} timed out") from e
-            raise
-        if "SANDBOX-ENV-READY" not in setup.stdout:
-            raise SandboxError(f"could not prepare the environment for {root.name}: "
-                               f"{(setup.stderr or setup.stdout)[-600:]}")
-        failed = setup.stdout.split("SANDBOX-ENV-READY", 1)[1].strip()
-        if failed not in ("", "[]"):
+        failed, _said = _install(
+            vol, root.name, wanted, digest=digest,
+            timeout=float(os.getenv("SANDBOX_ENV_TIMEOUT", "1200")))
+        if failed:
             logger.warning(f"🐳 {root.name}: could not install {failed}")
         _env_ready[vol] = digest
         return vol
@@ -837,11 +1075,16 @@ def drop_env(project_root: str | os.PathLike) -> None:
 # ── One call ──────────────────────────────────────────────────────────────────
 
 def _docker_run(args, *, timeout, cwd, env_extra, shell, network, project,
-                image=None, **kwargs):
+                image=None, scratch=(), **kwargs):
+    if network:
+        raise SandboxError("a container that holds a build never gets a network; "
+                           "use install_packages() or npm_install()")
+    if project is not None and _key(str(Path(project).resolve())) == _key(str(_output_dir())):
+        project = None     # the folder that holds every build is not a build
     _runtime_args()        # refuse before ANY container or volume is made
     ensure_image(image)
     strings = [args] if isinstance(args, str) else [str(a) for a in args]
-    plan = _plan(strings + [str(v) for v in env_extra.values()], cwd, project)
+    plan = _plan(strings + [str(v) for v in env_extra.values()], cwd, project, scratch)
 
     primary = _build_root(project) if project is not None else (
         plan.projects[0] if plan.projects else None)
@@ -855,7 +1098,7 @@ def _docker_run(args, *, timeout, cwd, env_extra, shell, network, project,
 
     env = {"HOME": "/tmp", "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
     if vol:
-        env.update(PATH=_ENV_PATH, npm_config_cache="/env/.npm",
+        env.update(PATH=_ENV_PATH, npm_config_cache="/tmp/.npm",
                    PIP_DISABLE_PIP_VERSION_CHECK="1")
     for name, value in env_extra.items():
         value = str(value)
@@ -874,7 +1117,7 @@ def _docker_run(args, *, timeout, cwd, env_extra, shell, network, project,
 
     name = f"aia-sbx-{uuid.uuid4().hex[:12]}"
     cmd = ["docker", "run", "--rm", *_runtime_args(), "--name", name, "--label", _LABEL, "--init",
-           *_limits(), "--network", "bridge" if network else "none", "-w", workdir]
+           *_limits(), "--network", "none", "-w", workdir]
     if (image or IMAGE) == WEB_IMAGE:
         # Chromium writes its shared memory here; Docker's default 64m makes
         # it crash on a real page. Only the browser image pays for it.
@@ -883,7 +1126,9 @@ def _docker_run(args, *, timeout, cwd, env_extra, shell, network, project,
         cmd += ["--mount", f"type=bind,source={host},target={cont}"
                 + (",readonly" if readonly else "")]
     if vol:
-        cmd += ["--mount", f"type=volume,source={vol},target=/env"]
+        # Read-only: a program that could write here could leave something for
+        # the next call, or the next install, to run.
+        cmd += ["--mount", f"type=volume,source={vol},target=/env,readonly"]
     for k, v in env.items():
         cmd += ["-e", f"{k}={v}"]
     cmd.append(image or IMAGE)
@@ -903,23 +1148,39 @@ def _docker_run(args, *, timeout, cwd, env_extra, shell, network, project,
         # has given up on it. ANY exception, not only a timeout: a Ctrl-C, a
         # worker thread torn down mid-call or an OSError left `aia-sbx-*`
         # running with nothing left to kill it.
-        try:
-            _docker(["kill", name], timeout=30)
-        except Exception:
-            pass
+        # `rm -f` as well: the clean-up below must not race a program that is
+        # still running and can put its link back.
+        for stop in (["kill", name], ["rm", "-f", name]):
+            try:
+                _docker(stop, timeout=30)
+            except Exception:
+                pass
         raise
     finally:
         # The program may have planted symlinks in what it could write. On a
         # POSIX host its paths are the host's, so a link out of the build is a
         # link to the host's files; see tools/build_files.py. FIFOs, sockets
         # and device nodes go too: a FIFO hangs the first host-side reader.
-        from tools.build_files import purge_unsafe
+        #
+        # FAIL CLOSED (security scan 2026-12-29). A folder that could not be
+        # checked was logged and served anyway, and generated code can arrange
+        # that (`chmod 0311 .`, or folders nested past the recursion limit), so
+        # its link to the server's environment reached the ZIP. It is moved out
+        # of reach instead, and the call fails.
+        from tools.build_files import purge_unsafe, quarantine
+        unchecked = []
         for host, _cont, readonly in plan.mounts:
             if not readonly and Path(host).is_dir():
                 try:
                     purge_unsafe(host)
-                except Exception as e:                  # never fails the call
-                    logger.warning(f"link purge failed for {host}: {e}")
+                except Exception as e:
+                    logger.error(f"🔒 {host} could not be checked: "
+                                 f"{type(e).__name__}: {e}")
+                    quarantine(host)
+                    unchecked.append(Path(host).name)
+        if unchecked:
+            raise SandboxError(f"{', '.join(unchecked)} could not be checked after "
+                               "the run and was removed")
     err = proc.stderr
     if isinstance(err, bytes):
         err = err.decode("utf-8", "replace")

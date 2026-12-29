@@ -1373,12 +1373,14 @@ Rules:
         """Build a concise file tree of the project (max 25 lines)."""
         project_dir = Path(config.OUTPUT_DIR) / root
         if not project_dir.exists():
-            return f"{root}/"
+            return "./"
 
         SKIP = {"__pycache__", "node_modules", ".git", "venv", ".venv",
                 "env", "dist", ".pytest_cache", "*.pyc"}
 
-        lines = [f"{root}/"]
+        # `./`, not the folder's name: that name holds eight characters of the
+        # build id, and this tree goes into a README other people may read.
+        lines = ["./"]
         try:
             for path in sorted(project_dir.rglob("*")):
                 rel = path.relative_to(project_dir)

@@ -141,18 +141,13 @@ def _send_in_background(tasks: BackgroundTasks, to: str, message: tuple[str, str
     tasks.add_task(_send)
 
 
-def _may_send_code(user_id: str, purpose: str) -> bool:
-    if db.count_recent_codes(user_id, purpose, _CODE_MIN_INTERVAL) >= 1:
-        return False
-    return db.count_recent_codes(user_id, purpose, 3600) < _CODE_HOURLY_CAP
-
-
 def _issue_code(tasks: BackgroundTasks, user: dict, purpose: str) -> bool:
-    if not _may_send_code(user["id"], purpose):
-        return False
     code = new_code()
-    db.create_auth_code(user["id"], purpose, code_hash(user["id"], purpose, code),
-                        CODE_TTL_SECONDS)
+    if not db.issue_auth_code(user["id"], purpose,
+                              code_hash(user["id"], purpose, code), CODE_TTL_SECONDS,
+                              min_interval=_CODE_MIN_INTERVAL,
+                              hourly_cap=_CODE_HOURLY_CAP):
+        return False
     template = mailer.verification_email if purpose == VERIFY else mailer.reset_email
     _send_in_background(tasks, user["email"], template(code, CODE_TTL_SECONDS))
     return True

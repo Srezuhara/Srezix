@@ -226,6 +226,31 @@ def plan(older_than_days: int, statuses) -> tuple[list[dict], list[str]]:
     return targets, kept
 
 
+def drop_quarantined(older_than_days: int) -> int:
+    """Delete old folders `tools.build_files.quarantine` set aside. Never raises."""
+    import tempfile
+    import time
+
+    import config
+    from tools.build_files import QUARANTINE, delete_tree
+
+    cutoff = time.time() - older_than_days * 86400
+    dropped = 0
+    for parent in {str(config.OUTPUT_DIR), tempfile.gettempdir()}:
+        holder = Path(parent) / QUARANTINE
+        try:
+            old = [p for p in holder.iterdir() if p.lstat().st_ctime < cutoff]
+        except OSError:
+            continue
+        for p in old:
+            try:
+                delete_tree(p)
+                dropped += 1
+            except OSError as e:
+                logger.warning(f"🗂️  Could not delete {p}: {e}")
+    return dropped
+
+
 def sweep(older_than_days: int | None = None, statuses=None,
           dry_run: bool = True) -> dict:
     """
@@ -274,6 +299,7 @@ def sweep(older_than_days: int | None = None, statuses=None,
         except Exception as e:
             errors.append({"build_id": build_id, "error": str(e)})
 
+    drop_quarantined(older_than_days)
     if deleted or errors:
         logger.info(f"🗂️  Retention: deleted {len(deleted)} build(s), "
                     f"{len(errors)} error(s)")

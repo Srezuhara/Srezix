@@ -25,7 +25,8 @@ The agent returns a list of TsDebugResult, one per fixed file (or error).
 """
 
 import logging
-from tools.build_files import write_text_nofollow
+from tools.build_files import (PathEscape, clean_rel, confined,
+                               read_text_confined, write_text_nofollow)
 import re
 import subprocess
 import sys
@@ -188,6 +189,15 @@ RULES:
         if (frontend_dir / "node_modules").exists():
             return
         logger.info("📦 FrontendDebugger: installing npm dependencies...")
+        if sandbox.backend() == "docker":
+            try:
+                r = sandbox.npm_install(frontend_dir, flags=["--legacy-peer-deps"],
+                                        timeout=300)
+                if r.returncode != 0:
+                    logger.warning(f"⚠️  npm install failed: {(r.stderr or '')[-300:]}")
+            except Exception as e:
+                logger.warning(f"⚠️  npm install failed: {e}")
+            return
         try:
             # Through the sandbox, and with `--ignore-scripts`: lifecycle
             # scripts (the package.json's own and every dependency's) are
@@ -199,7 +209,6 @@ RULES:
                 cwd=str(frontend_dir),
                 capture_output=True,
                 timeout=180,
-                network=True,
             )
         except Exception as e:
             logger.warning(f"⚠️  npm install failed: {e}")
@@ -262,8 +271,15 @@ RULES:
             if ts_code in IGNORABLE_TS_CODES:
                 continue
 
-            # Normalise path separator
-            rel_path = raw_path.replace("\\", "/").lstrip("./")
+            # The path is TEXT a tool printed about generated code, so it can
+            # say anything. `.lstrip("./")` let `src/../../../<other build>/x`
+            # through, and the fix below then rewrote another user's file.
+            try:
+                rel_path = clean_rel(raw_path)
+                confined(frontend_dir, rel_path)
+            except PathEscape as e:
+                logger.warning(f"⚠️  ignoring a tsc error outside this build: {e}")
+                continue
 
             error_line = f"  {raw_path}:{line_col} [{ts_code}] {message}"
             errors_by_file.setdefault(rel_path, []).append(error_line)
@@ -278,7 +294,7 @@ RULES:
         errors:       list[str],
         frontend_dir: Path,
     ) -> TsDebugResult:
-        abs_path = frontend_dir / rel_path
+        abs_path = confined(frontend_dir, rel_path)
         result   = TsDebugResult(
             file_path=f"frontend/{rel_path}",
             success=False,
@@ -291,7 +307,9 @@ RULES:
             return result
 
         try:
-            original_code = abs_path.read_text(encoding="utf-8", errors="ignore")
+            original_code = read_text_confined(frontend_dir, abs_path, errors="ignore")
+            if original_code is None:
+                raise OSError("not a regular file")
         except Exception as e:
             result.skipped     = True
             result.skip_reason = f"read error: {e}"
@@ -305,7 +323,7 @@ RULES:
                 break
 
             try:
-                write_text_nofollow(abs_path, fixed_code)
+                write_text_nofollow(abs_path, fixed_code, root=frontend_dir)
             except Exception as e:
                 result.skipped     = True
                 result.skip_reason = f"write error: {e}"

@@ -1675,7 +1675,7 @@ class Pipeline:
                 )
                 if note:
                     logger.info(f"  \U0001f9ed {note}")
-                path = f"{root}/{blame}" if not blame.startswith(root) else blame
+                path = blame if blame.startswith(f"{root}/") else f"{root}/{blame}"
                 self._smoke_runtime_errors[path] = (
                     f"the app does not start — importing it raises: "
                     f"{self._trim_keeping_frames(smoke.error)}"
@@ -1755,7 +1755,7 @@ class Pipeline:
             )
             if note:
                 logger.info(f"  \U0001f9ed {note}")
-            path = f"{root}/{blame}" if not blame.startswith(root) else blame
+            path = blame if blame.startswith(f"{root}/") else f"{root}/{blame}"
             existing = self._smoke_runtime_errors.get(path, "")
             entry = (
                 f"{probe.method} {probe.path}"
@@ -4526,8 +4526,13 @@ class Pipeline:
             disagreement = cross_check(label, (result.intent or {}).get("app_type"))
             if disagreement:
                 lines.append(f"- {disagreement}")
-            with open(target, "a", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
+            # Read and rewritten rather than opened with "a", which would
+            # append THROUGH a link left there by generated code.
+            from tools.build_files import read_text_confined
+            existing = read_text_confined(out, target)
+            if existing is None:
+                return
+            write_text_nofollow(target, existing + "\n".join(lines) + "\n", root=out)
             result.preflight_disagreement = disagreement
         except Exception as e:
             logger.warning(f"⚠️  Could not note the preflight label: {e}")

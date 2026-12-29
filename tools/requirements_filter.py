@@ -30,7 +30,9 @@ them is dropped by this filter.
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 
 logger = logging.getLogger(__name__)
@@ -96,12 +98,62 @@ def filter_text(text: str) -> tuple[list[str], list[str]]:
     return kept, dropped
 
 
+# ── package.json ─────────────────────────────────────────────────────────────
+
+_NPM_NAME = re.compile(r"(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*", re.IGNORECASE)
+# A version range or a tag. No `/` and no `:`, which every other kind of spec
+# (git, `user/repo`, a URL, `file:`, `link:`, an `npm:` alias) needs.
+_NPM_SPEC = re.compile(r"[\^~<>=*0-9A-Za-z.\-+ |]*")
+_NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies",
+                 "peerDependencies")
+
+
+def filter_package_json(text: str) -> tuple[dict, list[str]]:
+    """
+    `(manifest, reasons)`: the parts of a package.json npm may see while the
+    network is on. Only registry dependencies survive; scripts, `overrides`,
+    `workspaces` and every other key are left out.
+    """
+    dropped: list[str] = []
+    try:
+        pkg = json.loads(text)
+    except ValueError as e:
+        return {}, [f"package.json is not valid JSON ({e})"]
+    if not isinstance(pkg, dict):
+        return {}, ["package.json is not an object"]
+    out: dict = {"name": "generated-app", "version": "0.0.0", "private": True}
+    if isinstance(pkg.get("name"), str) and _NPM_NAME.fullmatch(pkg["name"]):
+        out["name"] = pkg["name"]
+    for section in _NPM_SECTIONS:
+        deps = pkg.get(section)
+        if not isinstance(deps, dict):
+            continue
+        kept = {}
+        for name, spec in deps.items():
+            if (_NPM_NAME.fullmatch(name) and isinstance(spec, str)
+                    and _NPM_SPEC.fullmatch(spec)
+                    and not spec.lower().endswith((".tgz", ".tar", ".tar.gz"))):
+                kept[name] = spec
+            else:
+                dropped.append(f"{str(name)[:60]!r}: {str(spec)[:60]!r} is not a "
+                               "registry version")
+        if kept:
+            out[section] = kept
+    return out, dropped
+
+
 def filter_files(paths) -> tuple[list[str], list[str]]:
     """`filter_text` over several requirements files, in order."""
+    from tools.build_files import read_text_confined
+
     kept, dropped = [], []
     for p in paths:
         try:
-            text = open(p, encoding="utf-8", errors="ignore").read()
+            # The folder it sits in is the root: the file itself is never a link.
+            text = read_text_confined(os.path.dirname(os.path.abspath(p)), p,
+                                      errors="ignore")
+            if text is None:
+                raise OSError("not a regular file")
         except OSError as e:
             dropped.append(f"{p}: could not be read ({e})")
             continue

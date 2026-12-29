@@ -221,7 +221,11 @@ def run_python(file_path: str, timeout: int = _DEFAULT_TIMEOUT) -> ExecutionResu
     sibling_source_dirs: list[str] = []
     try:
         from tools.code_introspect import shadows_installed_package
-        for sibling in sorted(run_dir.parent.iterdir()):
+        # For a file at the top of a build the "siblings" are OTHER BUILDS.
+        # Naming them here also had the sandbox mount every one of them
+        # (security scan 2026-12-29).
+        at_top = run_dir.parent == Path(config.OUTPUT_DIR).resolve()
+        for sibling in [] if at_top else sorted(run_dir.parent.iterdir()):
             if not sibling.is_dir() or sibling == run_dir:
                 continue
             if sibling.name.startswith((".", "__")) or sibling.name in _NON_SOURCE_DIRS:

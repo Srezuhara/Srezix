@@ -35,6 +35,7 @@ What deliberately did NOT change
 import logging
 import os
 import sqlite3
+import threading
 from uuid import uuid4
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -1376,8 +1377,41 @@ def create_auth_code(
         ))
 
 
+#: Serialises every read-then-write on emailed codes. There is one API process.
+_auth_code_lock = threading.Lock()
+
+
+def issue_auth_code(user_id: str, purpose: str, code_hash: str, ttl_seconds: int,
+                    *, min_interval: int, hourly_cap: int) -> bool:
+    """
+    `create_auth_code`, if the address may be sent another one now.
+
+    The count and the insert are one step: checked separately, requests that
+    arrived together all saw "none sent yet" and every one sent an email.
+    """
+    with _auth_code_lock:
+        if count_recent_codes(user_id, purpose, min_interval) >= 1:
+            return False
+        if count_recent_codes(user_id, purpose, 3600) >= hourly_cap:
+            return False
+        create_auth_code(user_id, purpose, code_hash, ttl_seconds)
+        return True
+
+
 def check_auth_code(user_id: str, purpose: str, matches, max_attempts: int,
                     daily_failures: int | None = None) -> bool:
+    """`_check_auth_code`, one caller at a time (security scan 2026-12-29).
+
+    Guesses sent in parallel all read the same `attempts`, so 50 of 50 were
+    compared against a code that allows five.
+    """
+    with _auth_code_lock:
+        return _check_auth_code(user_id, purpose, matches, max_attempts,
+                                daily_failures)
+
+
+def _check_auth_code(user_id: str, purpose: str, matches, max_attempts: int,
+                     daily_failures: int | None = None) -> bool:
     """
     Consume the user's live code for `purpose` if `matches(code_hash)` is True.
 
@@ -1417,10 +1451,23 @@ def check_auth_code(user_id: str, purpose: str, matches, max_attempts: int,
         if row.attempts >= max_attempts or _dt.fromisoformat(row.expires_at) <= now:
             row.consumed_at = now.isoformat()
             return False
+        # The guess is PAID FOR before it is compared, by an UPDATE that only
+        # succeeds while attempts are left. The lock above already serialises
+        # this process; this holds even if a second one is ever added.
+        spent = s.execute(
+            update(AuthCode)
+            .where(AuthCode.id == row.id, AuthCode.consumed_at.is_(None),
+                   AuthCode.attempts < max_attempts)
+            .values(attempts=AuthCode.attempts + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if spent.rowcount != 1:
+            return False
+        s.refresh(row)
         if matches(row.code_hash):
+            row.attempts -= 1               # `attempts` counts WRONG guesses
             row.consumed_at = now.isoformat()
             return True
-        row.attempts += 1
         if row.attempts >= max_attempts:
             row.consumed_at = now.isoformat()
         return False

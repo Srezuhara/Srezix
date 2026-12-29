@@ -68,13 +68,58 @@ def _target_escapes(link: Path, root: Path) -> bool:
     return not _inside(target, root)
 
 
+#: Past either of these a build folder is not something this module can vouch
+#: for, and it says so instead of checking part of it.
+MAX_DEPTH = 100
+MAX_ENTRIES = 500_000
+
+
+class UncheckableBuild(RuntimeError):
+    """A build folder that could not be checked completely after a run."""
+
+
+def _walk_strict(base: Path) -> Iterator[tuple[str, list[str], list[str]]]:
+    """
+    `os.walk` that sees EVERY folder or raises (security scan 2026-12-29).
+
+    `os.walk` silently skips a folder it cannot list, and generated code runs
+    as the same uid as this process, so a program could `chmod 0311` its own
+    build and the purge below found nothing to remove. It is also recursive on
+    Python 3.11, so a folder nested 1,000 deep ended the purge with a
+    RecursionError. This one gives itself back the owner's permissions first,
+    keeps its own stack, never enters a link, and raises on anything it cannot
+    read or that is past the caps.
+    """
+    if not base.is_dir():
+        return
+    stack = [(str(base), 0)]
+    seen = 0
+    while stack:
+        folder, depth = stack.pop()
+        if depth > MAX_DEPTH:
+            raise UncheckableBuild(f"{base}: folders nested more than {MAX_DEPTH} deep")
+        if os.name != "nt":                  # Windows has no owner bits to lose
+            mode = stat.S_IMODE(os.lstat(folder).st_mode)
+            if mode & 0o700 != 0o700:
+                os.chmod(folder, mode | 0o700)
+        dirs, files = [], []
+        with os.scandir(folder) as entries:
+            for e in entries:
+                (dirs if e.is_dir(follow_symlinks=False) else files).append(e.name)
+        seen += len(dirs) + len(files)
+        if seen > MAX_ENTRIES:
+            raise UncheckableBuild(f"{base}: more than {MAX_ENTRIES} entries")
+        yield folder, dirs, files
+        stack.extend((os.path.join(folder, d), depth + 1) for d in dirs)
+
+
 def escaping_links(root: str | os.PathLike) -> list[Path]:
     """Every symlink under `root` whose target leaves `root`. Never follows one."""
     base = Path(os.path.realpath(root))
     found: list[Path] = []
     if not base.is_dir():
         return found
-    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+    for dirpath, dirnames, filenames in _walk_strict(base):
         for name in dirnames + filenames:
             p = Path(dirpath) / name
             if p.is_symlink() and _target_escapes(p, base):
@@ -83,14 +128,15 @@ def escaping_links(root: str | os.PathLike) -> list[Path]:
 
 
 def purge_escaping_links(root: str | os.PathLike) -> int:
-    """Delete every link under `root` that points outside it. Returns the count."""
+    """Delete every link under `root` that points outside it. Returns the count.
+
+    Raises when one cannot be removed: a link that is still there is still a
+    way to the host's files, so the caller must not carry on with the build.
+    """
     removed = 0
     for link in escaping_links(root):
-        try:
-            link.unlink()
-            removed += 1
-        except OSError as e:
-            logger.warning(f"could not remove escaping link {link}: {e}")
+        link.unlink()
+        removed += 1
     if removed:
         logger.warning(
             f"🔗 Removed {removed} symlink(s) pointing outside the build at {root}")
@@ -108,13 +154,10 @@ def special_files(root: str | os.PathLike) -> list[Path]:
     found: list[Path] = []
     if not base.is_dir():
         return found
-    for dirpath, _dirnames, filenames in os.walk(base, followlinks=False):
+    for dirpath, _dirnames, filenames in _walk_strict(base):
         for name in filenames:
             p = Path(dirpath) / name
-            try:
-                mode = os.lstat(p).st_mode
-            except OSError:
-                continue
+            mode = os.lstat(p).st_mode
             if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode) or stat.S_ISDIR(mode)):
                 found.append(p)
     return found
@@ -124,20 +167,81 @@ def purge_unsafe(root: str | os.PathLike) -> int:
     """
     What runs after every sandboxed program exits: escaping links and special
     files are deleted. Links INSIDE the build stay (`node_modules/.bin`).
-    Returns how many entries were removed.
+    Returns how many entries were removed. RAISES if any part of the folder
+    could not be checked or cleaned; the caller must then `quarantine` it.
     """
     removed = purge_escaping_links(root)
     specials = 0
     for p in special_files(root):
-        try:
-            p.unlink()
-            specials += 1
-        except OSError as e:
-            logger.warning(f"could not remove special file {p}: {e}")
+        p.unlink()
+        specials += 1
     if specials:
         logger.warning(
             f"🔗 Removed {specials} FIFO/socket/device file(s) from the build at {root}")
     return removed + specials
+
+
+QUARANTINE = ".quarantine"
+
+
+def quarantine(root: str | os.PathLike) -> Path | None:
+    """
+    Take a build folder that could not be checked out of everyone's reach.
+
+    It is MOVED into a dot-folder beside it, which the sandbox never mounts and
+    no route reads, so every later reader (the ZIP, the reports, publish,
+    refine, the debugger's prompts) finds no such folder. A flag would have to
+    be checked in each of those places; a missing folder does not. Returns
+    where it went, or None when it could not be moved, in which case the folder
+    is made unreadable instead.
+    """
+    import uuid
+    p = Path(os.path.abspath(root))
+    try:
+        holder = p.parent / QUARANTINE
+        holder.mkdir(mode=0o700, exist_ok=True)
+        if not os.path.islink(p):
+            os.chmod(p, 0o700)
+        dest = holder / f"{p.name}-{uuid.uuid4().hex[:8]}"
+        os.rename(p, dest)
+        logger.error(f"🔒 {p.name} could not be checked after a run and was "
+                     f"moved to {dest}")
+        return dest
+    except OSError as e:
+        logger.error(f"🔒 could not quarantine {p}: {e}; making it unreadable")
+        try:
+            os.chmod(p, 0)
+        except OSError as e2:
+            logger.error(f"🔒 {p} could not be made unreadable either: {e2}")
+        return None
+
+
+def delete_tree(root: str | os.PathLike) -> None:
+    """
+    Delete a quarantined folder, however deeply it is nested.
+
+    `shutil.rmtree` is recursive on Python 3.11 and a path has a maximum
+    length, and a folder can be in quarantine BECAUSE of its depth. So each
+    subfolder is first moved up beside the root, which keeps every path short.
+    Never follows a link.
+    """
+    import uuid
+    top = Path(os.path.abspath(root))
+    stack = [str(top)]
+    while stack:
+        folder = stack.pop()
+        os.chmod(folder, 0o700)
+        with os.scandir(folder) as entries:
+            children = [(e.path, e.is_dir(follow_symlinks=False)) for e in entries]
+        for path, is_dir in children:
+            if is_dir:
+                os.chmod(path, 0o700)
+                moved = str(top.parent / f"{top.name}.{uuid.uuid4().hex}")
+                os.rename(path, moved)
+                stack.append(moved)
+            else:
+                os.unlink(path)
+        os.rmdir(folder)
 
 
 # ── Writers: never through a link ────────────────────────────────────────────
@@ -248,9 +352,18 @@ def write_bytes_nofollow(path: str | os.PathLike, data: bytes) -> None:
 
 
 def write_text_nofollow(path: str | os.PathLike, text: str,
-                        encoding: str = "utf-8", errors: str | None = None) -> None:
-    """`Path.write_text` (same newline handling), never through a link."""
+                        encoding: str = "utf-8", errors: str | None = None,
+                        *, root: str | os.PathLike | None = None) -> None:
+    """`Path.write_text` (same newline handling), never through a link.
+
+    `root`: the build this write belongs to. A path that came out of a tool's
+    output must pass it: `_check_parent` alone only knows the path lands in
+    SOME build, which let one build's error text rewrite another's files.
+    """
     p = Path(path)
+    if root is not None and not _inside(Path(os.path.realpath(p.parent)),
+                                        Path(os.path.realpath(root))):
+        raise PathEscape(f"{path}: outside {root}")
     _check_parent(p)
     _clear_destination(p)
     fd = _open_nofollow(p)
@@ -309,6 +422,15 @@ def read_confined(root: str | os.PathLike, path: str | os.PathLike) -> bytes | N
     if not p.is_file() or not _inside(Path(os.path.realpath(p)), real_root):
         return None
     return p.read_bytes()
+
+
+def read_text_confined(root: str | os.PathLike, path: str | os.PathLike,
+                       encoding: str = "utf-8", errors: str = "replace") -> str | None:
+    """`read_confined` as text, with `Path.read_text`'s newline handling."""
+    raw = read_confined(root, path)
+    if raw is None:
+        return None
+    return raw.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def ignore_links(src_dir: str, names: list[str]) -> set[str]:

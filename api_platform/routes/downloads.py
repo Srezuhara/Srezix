@@ -317,14 +317,16 @@ summary was assembled from the build record at download time.*
 # ── SETUP.md helpers ──────────────────────────────────────────────────────────
 
 def _read_or_generate_setup(output_dir: Path, project: dict) -> str:
-    setup_file = output_dir / "SETUP.md"
-    if setup_file.exists():
-        try:
-            content = setup_file.read_text(encoding="utf-8")
-            if len(content.strip()) > 200:
-                return content
-        except Exception:
-            pass
+    # Never through a link: generated code can leave `SETUP.md` pointing at a
+    # host file (`/proc/self/environ` holds this server's secrets), and this
+    # text goes straight into the ZIP (security scan 2026-12-29).
+    from tools.build_files import read_text_confined
+    try:
+        content = read_text_confined(output_dir, output_dir / "SETUP.md")
+        if content and len(content.strip()) > 200:
+            return content
+    except OSError:
+        pass
     return _generate_fallback_setup(output_dir, project)
 
 
@@ -487,14 +489,15 @@ Visit **http://localhost:8000/docs** to verify.
 # ── File inspection utilities ──────────────────────────────────────────────────
 
 def _read_requirements(output_dir: Path) -> list[str]:
+    from tools.build_files import read_text_confined
     for candidate in ["requirements.txt", "backend/requirements.txt"]:
-        f = output_dir / candidate
-        if f.exists():
-            try:
-                lines = f.read_text(encoding="utf-8").splitlines()
-                return [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
-            except Exception:
-                pass
+        try:
+            text = read_text_confined(output_dir, output_dir / candidate)
+        except OSError:
+            text = None
+        if text is not None:
+            lines = text.splitlines()
+            return [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
     return []
 
 
@@ -506,8 +509,9 @@ def _scan_env_vars(output_dir: Path) -> set[str]:
     ]
     found: set[str] = set()
     SKIP = {"__pycache__", "node_modules", ".git", "venv", ".venv", "tests"}
-    for py_file in output_dir.rglob("*.py"):
-        if any(s in py_file.parts for s in SKIP):
+    from tools.build_files import iter_files          # never through a link
+    for py_file in iter_files(output_dir):
+        if py_file.suffix != ".py" or any(s in py_file.parts for s in SKIP):
             continue
         try:
             src = py_file.read_text(encoding="utf-8", errors="ignore")
@@ -522,7 +526,8 @@ def _scan_endpoints(output_dir: Path) -> list[tuple[str, str]]:
     pattern          = re.compile(
         r'@(?:router|app)\.(get|post|put|patch|delete)\(["\']([^"\']+)["\']'
     )
-    routes_candidates = list(output_dir.rglob("routes.py"))
+    from tools.build_files import iter_files          # never through a link
+    routes_candidates = [p for p in iter_files(output_dir) if p.name == "routes.py"]
     if not routes_candidates:
         return []
     try:

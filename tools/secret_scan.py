@@ -235,6 +235,10 @@ def scan_text(text: str, where: str, *, assignments: bool = True,
 
 def _read_text(path: Path) -> str | None:
     try:
+        # A link or FIFO is never opened: it is not part of what is published
+        # (remix drops links), and it can name a host file.
+        if path.is_symlink() or not path.is_file():
+            return None
         if path.stat().st_size > _MAX_BYTES:
             return None
         raw = path.read_bytes()

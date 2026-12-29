@@ -341,9 +341,7 @@ def _extract_heavy_package_from_timeout(file_path: str) -> str | None:
     full rewrite is needed.
     """
     try:
-        source = (Path(config.OUTPUT_DIR) / file_path).read_text(
-            encoding="utf-8", errors="ignore"
-        )
+        source = read_file(file_path)       # confined to the build, never a link out
     except Exception:
         return None
 
@@ -2199,13 +2197,27 @@ Return ONLY the complete rewritten Python code. No markdown, no explanation."""
             logger.warning(f"  ⚠️  sys.path injection failed for {file_path}: {e}")
             return False
 
-    def _extract_root_cause_file(self, error_text: str) -> str | None:
-        output_dir = str(Path(config.OUTPUT_DIR).resolve()).replace("\\", "/")
-        matches    = re.findall(r'File "([^"]+\.py)"', error_text)
-        for fpath in reversed(matches):
-            norm = fpath.replace("\\", "/")
-            if output_dir in norm:
-                return norm.split(output_dir + "/")[-1]
+    def _extract_root_cause_file(self, error_text: str, file_path: str) -> str | None:
+        """
+        The deepest traceback frame that lies in the SAME build as `file_path`.
+
+        The traceback is printed by generated code, so a frame can name any
+        file. Accepting everything under OUTPUT_DIR let one build have another
+        user's file "repaired". Resolved before it is compared, because
+        `<this build>/../<other build>/x.py` also starts with this build.
+        """
+        parts = Path(file_path).parts
+        if not parts:
+            return None
+        out  = Path(config.OUTPUT_DIR).resolve()
+        root = out / parts[0]
+        for fpath in reversed(re.findall(r'File "([^"]+\.py)"', error_text)):
+            try:
+                real = Path(fpath).resolve()
+                real.relative_to(root)
+                return real.relative_to(out).as_posix()
+            except (OSError, ValueError, RuntimeError):
+                continue
         return None
 
     # ── The definition the traceback does not carry ───────────────────────────
@@ -2470,7 +2482,7 @@ Return ONLY the complete rewritten Python code. No markdown, no explanation."""
 
             logger.warning(f"  ❌ [{file_path}] Error:\n{error_text[:400]}")
 
-            root_cause    = self._extract_root_cause_file(error_text)
+            root_cause    = self._extract_root_cause_file(error_text, file_path)
             file_to_fix   = root_cause if (root_cause and root_cause != file_path) else file_path
 
             if root_cause and root_cause != file_path:

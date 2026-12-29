@@ -521,6 +521,18 @@ class Tester(BaseAgent):
             "@testing-library/react @testing-library/jest-dom "
             "@testing-library/user-event"
         )
+        if sandbox.backend() == "docker":
+            for flag in ("--legacy-peer-deps", "--force"):
+                try:
+                    r = sandbox.npm_install(frontend_dir, packages.split(), dev=True,
+                                            flags=[flag], timeout=300)
+                except Exception as e:
+                    logger.warning(f"⚠️  npm install failed: {e}")
+                    continue
+                if r.returncode == 0:
+                    return True
+                logger.warning(f"⚠️  npm install failed: {(r.stderr or '')[-300:]}")
+            return False
         result = run_command(
             f"npm install --save-dev {packages} --silent --legacy-peer-deps "
             "--ignore-scripts",

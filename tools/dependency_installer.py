@@ -229,7 +229,7 @@ def pip_install(package: str, project: str | None = None) -> ExecutionResult:
     logger.info(f"📦 Installing Python package: {clean}")
     # Security review 2026-12-15 (F4): wheels from PyPI only; see
     # tools/requirements_filter.py. `package` already matched _SAFE_REQUIREMENT.
-    result = run_command(
+    result = _docker_install([package], project, 240) or run_command(
         f'"{sys.executable}" -m pip install "{package}" --quiet {_pip_safe_flags()}',
         timeout=120, network=True, project=project,
     )
@@ -261,6 +261,9 @@ def pip_install_requirements(requirements_file: str) -> ExecutionResult:
         return ExecutionResult(
             success=not refused, stdout="",
             stderr="; ".join(refused) if refused else "", returncode=0 if not refused else 1)
+    done = _docker_install(wanted, str(path.resolve().parent), 600)
+    if done is not None:
+        return done
     # Markers are written with single quotes so each requirement can sit in
     # double quotes for both `sh` and `cmd`.
     args = " ".join('"' + r.replace('"', "'") + '"' for r in wanted)
@@ -271,6 +274,29 @@ def pip_install_requirements(requirements_file: str) -> ExecutionResult:
         f'"{sys.executable}" -m pip install {args} --quiet {_pip_safe_flags()}',
         timeout=300, network=True, project=str(path.resolve().parent),
     )
+
+
+def _docker_install(reqs: list[str], project: str | None,
+                    timeout: int) -> ExecutionResult | None:
+    """
+    Install into the build's own environment, or None on the local backend.
+
+    On Docker nothing that holds a build has a network, so an install is not a
+    command run in the sandbox: see `sandbox.install_packages`.
+    """
+    from tools import sandbox
+    try:
+        if sandbox.backend() != "docker":
+            return None
+        if project is None:
+            return ExecutionResult(success=False, stdout="", returncode=-1,
+                                   stderr="no build to install the package into")
+        r = sandbox.install_packages(project, reqs, timeout=timeout)
+        return ExecutionResult(success=r.returncode == 0, stdout=r.stdout.strip(),
+                               stderr=r.stderr.strip(), returncode=r.returncode)
+    except Exception as e:
+        logger.error(f"💥 Install error: {e}")
+        return ExecutionResult(success=False, stdout="", stderr=str(e), returncode=-1)
 
 
 def _pip_safe_flags() -> str:
@@ -288,6 +314,15 @@ def npm_install(package: str = "", cwd: str = ".") -> ExecutionResult:
     # runs with the network on (security review 2026-12-15, F4).
     cmd = f"npm install {package} --ignore-scripts".replace("  ", " ")
     logger.info(f"📦 npm: {cmd} in {cwd}")
+    from tools import sandbox
+    if sandbox.backend() == "docker":
+        import config
+        try:
+            r = sandbox.npm_install(Path(config.OUTPUT_DIR) / cwd, package.split())
+        except Exception as e:
+            return ExecutionResult(success=False, stdout="", stderr=str(e), returncode=-1)
+        return ExecutionResult(success=r.returncode == 0, stdout=r.stdout,
+                               stderr=r.stderr, returncode=r.returncode)
     return run_command(cmd, cwd=cwd, timeout=180, network=True)
 
 

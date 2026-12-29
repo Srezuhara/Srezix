@@ -313,7 +313,8 @@ class HarnessError(RuntimeError):
     """The sandbox could not run the tool. A hole in the evidence, never a finding."""
 
 
-def _run(argv: list[str], import_root: Path, sandbox: Path) -> tuple[int, str, str]:
+def _run(argv: list[str], import_root: Path, sandbox: Path,
+         also: Path | None = None) -> tuple[int, str, str]:
     """
     Run the tool from inside `sandbox`, resolving imports against `import_root`.
 
@@ -354,7 +355,8 @@ def _run(argv: list[str], import_root: Path, sandbox: Path) -> tuple[int, str, s
             argv,
             capture_output=True, text=True, timeout=CLI_TIMEOUT,
             encoding="utf-8", errors="replace",
-            cwd=str(sandbox), env_extra=env,
+            cwd=str(sandbox), env_extra=env, project=str(import_root),
+            scratch=[also] if also else (),
             # A subcommand invoked for real may prompt for confirmation. With
             # inherited stdin that blocks until the timeout and reports as a
             # hang; with no stdin it gets EOF and carries on or exits.
@@ -1012,7 +1014,8 @@ def _probe_invocation(argv, sub, sub_help, run_dir, sandbox,
             for name in _SEED_FILES:
                 (work / name).write_text("sample\n", encoding="utf-8")
             _seed_dir(work)
-            return _run(argv + prefix + argl + extra, run_dir, work)
+            # `argl` names the seeded folder in `sandbox`, not the one in `work`.
+            return _run(argv + prefix + argl + extra, run_dir, work, also=sandbox)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -1182,7 +1185,7 @@ def _probe_documented_example(argv, sub, sub_help, run_dir, sandbox,
         _seed_dir(work)
         _seed_for_example(work, examples)
         before = _snapshot(work)
-        code, out, err = _run(argv + prefix + argl, run_dir, work)
+        code, out, err = _run(argv + prefix + argl, run_dir, work, also=sandbox)
         after = _snapshot(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
