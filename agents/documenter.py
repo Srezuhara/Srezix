@@ -1006,11 +1006,17 @@ everything downstream of it.
         if remediation is None or not getattr(remediation, "ran", False):
             return ""
         repaired = getattr(remediation, "repaired_files", []) or []
+        if getattr(remediation, "llm_used", False):
+            llm = "yes"
+        elif getattr(remediation, "quota_blocked", False):
+            llm = "no (quota unavailable — structural repairs only)"
+        else:
+            llm = "no (none of the open issues could be repaired automatically)"
         lines = [
             "### 🔧 What the automatic repair already tried",
             "",
             f"- Repair passes run: **{getattr(remediation, 'passes', 0)}**",
-            f"- LLM-backed repair: **{'yes' if getattr(remediation, 'llm_used', False) else 'no (quota unavailable — structural repairs only)'}**",
+            f"- LLM-backed repair: **{llm}**",
         ]
         if repaired:
             lines.append(f"- Files repaired: {', '.join(f'`{p}`' for p in repaired[:10])}")

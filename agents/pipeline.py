@@ -93,6 +93,7 @@ class RemediationReport:
     ran:            bool = False
     passes:         int  = 0
     llm_used:       bool = False
+    quota_blocked:  bool = False   # repairs were wanted and no quota was left
     repaired_files: list = field(default_factory=list)
     unresolved:     list = field(default_factory=list)   # human-readable issues
     # Real findings that do NOT mean the build is broken: the artifact was
@@ -2670,6 +2671,7 @@ class Pipeline:
         if not self._quota_available():
             report.unresolved = list(issues) + list(advisory)
             report.degraded   = True
+            report.quota_blocked = True
             logger.warning(
                 "  🔑 LLM quota exhausted — skipping LLM repair passes. "
                 "Structural repairs applied; remaining issues documented."

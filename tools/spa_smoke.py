@@ -212,7 +212,21 @@ try:
         browser = p.chromium.launch(channel="chromium-headless-shell",
                                     args=["--no-sandbox"])
         page = browser.new_page()
-        page.on("console", lambda m: record("console", m.text) if m.type == "error" else None)
+
+        def on_console(m):
+            if m.type != "error":
+                return
+            text = m.text
+            if text.startswith("Failed to load resource"):
+                # The message says "404" and not of WHAT; the address is the
+                # only part of it anyone can act on.
+                url = (m.location or {}).get("url") or ""
+                origin = "http://127.0.0.1:%d" % port
+                if url and url not in text:
+                    text += " at " + (url[len(origin):] if url.startswith(origin) else url)
+            record("console", text)
+
+        page.on("console", on_console)
         page.on("pageerror", lambda e: record("pageerror", e))
         # Chromium reports `requestfailed ... net::ERR_ABORTED` for a request
         # the server answered with an empty 204, right after its `response`.

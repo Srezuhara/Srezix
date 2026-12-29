@@ -1239,6 +1239,11 @@ class Debugger(BaseAgent):
         its `APIRouter`, and EITHER that router's own prefix equals P OR it has
         no prefix and every one of its routes already starts with P. Anything
         else (a different prefix, a mixed module) is left alone.
+
+        The router may be named through its module (`routes.router`) or
+        imported by name (`from routes import router`). Only the first was read
+        until build `ca5423e6` (2026-12-29), whose `/api/api/books` left every
+        call its page made answered 404.
         """
         by_stem: dict = {}
         for fp in file_paths:
@@ -1268,6 +1273,12 @@ class Debugger(BaseAgent):
                             if not isinstance(kw.value, ast.Constant):
                                 return None   # computed: cannot judge
                             prefix = kw.value.value or ""
+                if (isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ("include_router", "add_api_route")
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == attr):
+                    return None   # it also carries routes not written here
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     for d in node.decorator_list:
                         if (isinstance(d, ast.Call)
@@ -1294,22 +1305,37 @@ class Debugger(BaseAgent):
                 continue
             spans = []   # (lineno, col_start, col_end) of the `, prefix=...` text
             lines = content.splitlines(keepends=True)
+            # local name -> (module stem, name there); None when bound twice.
+            imported: dict = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    for a in node.names:
+                        local = a.asname or a.name
+                        home = (node.module.rsplit(".", 1)[-1], a.name)
+                        imported[local] = (
+                            home if imported.get(local, home) == home else None)
             for node in ast.walk(tree):
                 if not (isinstance(node, ast.Call)
                         and getattr(node.func, "attr", "") == "include_router"
-                        and node.args
-                        and isinstance(node.args[0], ast.Attribute)
-                        and isinstance(node.args[0].value, ast.Name)):
+                        and node.args):
+                    continue
+                target = node.args[0]
+                if (isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)):
+                    stem, attr = target.value.id, target.attr
+                elif isinstance(target, ast.Name) and imported.get(target.id):
+                    stem, attr = imported[target.id]
+                else:
                     continue
                 kw = next((k for k in node.keywords if k.arg == "prefix"), None)
                 if (kw is None or not isinstance(kw.value, ast.Constant)
                         or not isinstance(kw.value.value, str)):
                     continue
                 inc = _norm(kw.value.value)
-                homes = by_stem.get(node.args[0].value.id, [])
+                homes = by_stem.get(stem, [])
                 if not inc or len(homes) != 1:
                     continue
-                shape = _router_shape(homes[0], node.args[0].attr)
+                shape = _router_shape(homes[0], attr)
                 if shape is None:
                     continue
                 own, paths = _norm(shape[0]), [_norm(p) for p in shape[1]]
