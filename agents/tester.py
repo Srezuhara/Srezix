@@ -516,8 +516,11 @@ class Tester(BaseAgent):
         if not (frontend_dir / "package.json").exists():
             return False
         logger.info("📦 Installing Vitest for frontend tests...")
+        # Not `@vitest/coverage-v8`: nothing used it, and it was recorded in the
+        # project's package.json at a version that conflicts with vitest, so a
+        # plain `npm install` of the downloaded app failed.
         packages = (
-            "vitest jsdom @vitest/coverage-v8 "
+            "vitest jsdom "
             "@testing-library/react @testing-library/jest-dom "
             "@testing-library/user-event"
         )
