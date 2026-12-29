@@ -611,6 +611,19 @@ class Pipeline:
             r for r in executable_tests
             if getattr(r, "passed", 0) < getattr(r, "tests_generated", 0)
         ]
+        # The Vitest result stands for a folder, not a file the debugger can
+        # open, and a generated assertion must not decide a build. Reported in
+        # the scores and the handoff; `spa_smoke` judges the page itself.
+        frontend_tests = [r for r in failed_tests
+                          if getattr(r, "file_path", "") == "frontend/"]
+        failed_tests = [r for r in failed_tests if r not in frontend_tests]
+        for r in frontend_tests:
+            _note = (f"{r.tests_generated - r.passed} of {r.tests_generated} generated "
+                     f"frontend test(s) fail (`npm test` in frontend/)")
+            advisory.append(_note)
+            self._test_suite_issues.append(_note)
+        executable_tests = [r for r in executable_tests
+                            if getattr(r, "file_path", "") != "frontend/"]
         # Also advisory: no repair pass generates tests, so announcing this as
         # repairable guaranteed a pass that could do nothing about it.
         if not executable_tests and result.backend_files:

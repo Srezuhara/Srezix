@@ -28,6 +28,7 @@ import logging
 from tools.build_files import (PathEscape, clean_rel, confined,
                                read_text_confined, write_text_nofollow)
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -218,6 +219,13 @@ RULES:
         Run `npx tsc --noEmit` and return the combined stdout+stderr.
         Returns None if tsc / npx is not available.
         """
+        # `npx --no-install` still asks the registry about a package it cannot
+        # find, and the sandbox has no network, so a React app without
+        # TypeScript waited out the whole 60 s timeout to learn that.
+        installed = (frontend_dir / "node_modules" / "typescript").is_dir()
+        if not installed and (sandbox.backend() == "docker" or not shutil.which("tsc")):
+            logger.info("⏭️  FrontendDebugger: TypeScript is not installed — nothing to check")
+            return None
         try:
             result = sandbox.run(
                 ["npx", "--no-install", "tsc", "--noEmit", "--pretty", "false"],

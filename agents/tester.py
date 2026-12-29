@@ -169,13 +169,28 @@ for _name in os.listdir(_project_root):
         pass
 '''
 
+#: What runs a generated frontend's tests. Pinned to releases that work with the
+#: scaffold's vite 5 and with Node 18+, which SETUP.md asks for: unpinned, npm
+#: picked a vitest that cannot start on vite 5, and no frontend test ever ran.
+VITEST_PACKAGES = (
+    "vitest@^3.2.4", "jsdom@^26.1.0",
+    # A peer of the next one, which `--legacy-peer-deps` does not install.
+    "@testing-library/dom@^10.4.0", "@testing-library/react@^16.3.0", "@testing-library/jest-dom@^6.6.3",
+    "@testing-library/user-event@^14.6.1",
+)
+
+# `jsx: 'automatic'` as the app's own build has it: a component file has no
+# `import React`, and without this every render fails with "React is not defined".
 VITEST_CONFIG = """\
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
+  esbuild: { jsx: 'automatic' },
   test: {
     environment: 'jsdom',
     globals: true,
+    // `toBeInTheDocument` and the other DOM matchers.
+    setupFiles: ['@testing-library/jest-dom/vitest'],
     include: ['src/**/__tests__/**/*.{js,jsx,ts,tsx}', 'src/**/*.{test,spec}.{js,jsx,ts,tsx}'],
   },
 })
@@ -529,11 +544,7 @@ class Tester(BaseAgent):
         # Not `@vitest/coverage-v8`: nothing used it, and it was recorded in the
         # project's package.json at a version that conflicts with vitest, so a
         # plain `npm install` of the downloaded app failed.
-        packages = (
-            "vitest jsdom "
-            "@testing-library/react @testing-library/jest-dom "
-            "@testing-library/user-event"
-        )
+        packages = " ".join(VITEST_PACKAGES)
         if sandbox.backend() == "docker":
             for flag in ("--legacy-peer-deps", "--force"):
                 try:
@@ -637,6 +648,21 @@ Pattern (module import):
     it('module has expected shape', () => {{ expect(typeof {stem}Module).toBe('object') }})
   }})
 """
+        api_import = re.search(r"""from\s+['"](\.{1,2}/[^'"]*api(?:\.js)?)['"]""", code)
+        if api_import:
+            # The scaffold's api module has a DEFAULT export; a mock without one
+            # breaks the component before the test's first assertion.
+            path = re.sub(r"^\./", "../", api_import.group(1))
+            pattern_hint += f"""
+This file calls the backend through `{path}`. Mock it exactly like this, above the
+imports, and wait for the first render's request with `await screen.findBy...`:
+  vi.mock('{path}', () => {{
+    const api = {{ get: vi.fn(() => Promise.resolve([])), post: vi.fn(() => Promise.resolve({{}})),
+      put: vi.fn(() => Promise.resolve({{}})), patch: vi.fn(() => Promise.resolve({{}})),
+      del: vi.fn(() => Promise.resolve(null)), delete: vi.fn(() => Promise.resolve(null)) }}
+    return {{ default: api, api }}
+  }})
+"""
         prompt = f"""Write a Vitest test file for this JavaScript/TypeScript file.
 
 FILE: {target}
@@ -671,13 +697,17 @@ Rules:
     def _parse_vitest_results(self, output: str) -> tuple[int, int]:
         passed = 0
         failed = 0
-        m_pass = re.search(r'(\d+)\s+passed', output, re.IGNORECASE)
-        m_fail = re.search(r'(\d+)\s+failed', output, re.IGNORECASE)
+        output = re.sub(r'\x1b\[[0-9;]*m', '', output)
+        # The summary counts files on one line and tests on the next.
+        tests  = re.search(r'^\s*Tests\s+(.+)$', output, re.MULTILINE)
+        counts = tests.group(1) if tests else output
+        m_pass = re.search(r'(\d+)\s+passed', counts, re.IGNORECASE)
+        m_fail = re.search(r'(\d+)\s+failed', counts, re.IGNORECASE)
         if m_pass:
             passed = int(m_pass.group(1))
         if m_fail:
             failed = int(m_fail.group(1))
-        if passed == 0 and failed == 0:
+        if passed == 0 and failed == 0 and not tests:
             passed = len(re.findall(r'✓|✔|√', output))
             failed = len(re.findall(r'✗|✘|×|FAIL', output))
         return passed, failed

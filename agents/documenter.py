@@ -88,7 +88,7 @@ def with_launch_instructions(text: str, root: str) -> str:
          f"**4. Run the app**\n\n```bash\n{cmd}\n```\n\nThen open **{url}**."),
         # The SETUP.md prompt the documenter sends the model.
         ("  e. Start the server: `uvicorn main:app --reload --host 0.0.0.0 --port 8000`\n"
-         "  f. Verify: `curl http://localhost:8000/health` or visit http://localhost:8000/docs",
+         "  f. Verify: visit http://localhost:8000/docs",
          f"  e. Start the app: `{cmd}` (this is a {kind} app: there is no API\n"
          f"     server, no uvicorn and no /docs page)\n"
          f"  f. Verify: open {url} in a browser"),
@@ -96,14 +96,26 @@ def with_launch_instructions(text: str, root: str) -> str:
         ("### d) Start the backend server\n\n```bash\n# Run from the backend/ directory\n"
          "cd backend\nuvicorn main:app --reload --host 0.0.0.0 --port 8000\n```\n\n"
          "### e) Verify it's running\n\nVisit **http://localhost:8000/docs** in your "
-         "browser — you should see the interactive API docs.\n\n```bash\n"
-         "# Or test via curl\ncurl http://localhost:8000/health\n```",
+         "browser — you should see the interactive API docs.",
          f"### d) Start the app\n\n```bash\n{cmd}\n```\n\n"
          f"### e) Verify it's running\n\nOpen **{url}** in your browser."),
     )
     for old, new in swaps:
         text = text.replace(old, new)
     return text
+
+
+def use_docs_for_health(text: str, endpoints) -> str:
+    """
+    Point a "check that it runs" step at `/docs` when the app has no `/health`.
+
+    `/docs` exists in every FastAPI app; `/health` only when the model wrote
+    one, and a setup guide whose first check answers 404 reads as a broken app.
+    """
+    if re.search(r"/health\b", str(endpoints)):
+        return text
+    return re.sub(r"(localhost|127\.0\.0\.1|0\.0\.0\.0):8000/health\b/?",
+                  r"\1:8000/docs", text)
 
 
 @dataclass
@@ -1208,7 +1220,7 @@ Include:
   c. Install dependencies: `pip install -r requirements.txt`
   d. Create .env file with REAL env var names from above (show a template)
   e. Start the server: `uvicorn main:app --reload --host 0.0.0.0 --port 8000`
-  f. Verify: `curl http://localhost:8000/health` or visit http://localhost:8000/docs
+  f. Verify: visit http://localhost:8000/docs
 
 ## 3. Frontend Setup  (ONLY include this section if has_frontend is True)
   a. `cd frontend`
@@ -1245,7 +1257,7 @@ Rules:
         try:
             content = self.think(prompt)
             if content and len(content.strip()) > 200:
-                return content
+                return use_docs_for_health(content, endpoints)
         # Phase 21 fix: propagate quota death rather than silently downgrading to
         # the template. SETUP.md still gets written by the fallback path in
         # _finalise_with_context / the downloads route, so nothing is lost — but
@@ -1526,11 +1538,6 @@ uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ### e) Verify it's running
 
 Visit **http://localhost:8000/docs** in your browser — you should see the interactive API docs.
-
-```bash
-# Or test via curl
-curl http://localhost:8000/health
-```
 
 ---
 {frontend_section}
