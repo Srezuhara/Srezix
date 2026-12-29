@@ -214,11 +214,22 @@ try:
         page = browser.new_page()
         page.on("console", lambda m: record("console", m.text) if m.type == "error" else None)
         page.on("pageerror", lambda e: record("pageerror", e))
-        page.on("requestfailed", lambda r: record(
-            "request", "%s %s: %s" % (r.method, r.url, (r.failure or ""))))
-        page.on("response", lambda r: record(
-            "response", "%s %s -> %d" % (r.request.method, r.url, r.status))
-            if r.status >= 500 else None)
+        # Chromium reports `requestfailed ... net::ERR_ABORTED` for a request
+        # the server answered with an empty 204, right after its `response`.
+        # The answer is kept beside the problem so `_judge` can tell them apart.
+        answered = {}
+
+        def on_response(r):
+            answered[r.request] = r.status
+            if r.status >= 500:
+                record("response", "%s %s -> %d" % (r.request.method, r.url, r.status))
+
+        def on_failed(r):
+            record("request", "%s %s: %s" % (r.method, r.url, (r.failure or "")))
+            result["problems"][-1]["answered"] = answered.get(r)
+
+        page.on("requestfailed", on_failed)
+        page.on("response", on_response)
         page.goto("http://127.0.0.1:%d/" % port, wait_until="networkidle", timeout=60000)
         page.wait_for_timeout(500)
         body = (page.inner_text("body") or "").strip()
@@ -381,6 +392,11 @@ def _judge(payload: dict, frontend: str, shape: str) -> VerificationOutcome:
         elif kind == "console":
             findings.append(f"the browser console reports an error: {text}")
         elif kind == "request":
+            # Answered with "done, nothing to send back": that is a success,
+            # not a failed request. Build `c5d82430` (2026-12-29) was delivered
+            # as broken, after a repair pass, because its delete button worked.
+            if problem.get("answered") in (204, 205) and "ERR_ABORTED" in text:
+                continue
             findings.append(f"a request the page makes fails: {text}")
         elif kind == "response":
             findings.append(f"the backend answers the page with a server error: {text}")
