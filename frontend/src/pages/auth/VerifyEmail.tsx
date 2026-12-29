@@ -7,6 +7,8 @@ import { CTA } from '../../components/ui/primitives';
 import { useAuth } from '../../auth/useAuth';
 import { Alert, AuthLayout, Field } from './AuthLayout';
 import { describeAuthError } from './messages';
+import { TurnstileWidget, turnstileReady, useTurnstile }
+  from '../../components/shared/Turnstile';
 
 /** The server sends at most one code a minute; the button waits the same. */
 const RESEND_COOLDOWN_MS = 60_000;
@@ -26,6 +28,9 @@ export default function VerifyEmail() {
   const [busy, setBusy] = useState(false);
   const [resendAt, setResendAt] = useState(() => (params.get('sent') === '1' ? Date.now() + RESEND_COOLDOWN_MS : 0));
   const [now, setNow] = useState(() => Date.now());
+  const turnstile = useTurnstile();
+  // A token works once, so every request mounts a fresh widget.
+  const [checkRound, setCheckRound] = useState(0);
 
   useEffect(() => {
     if (resendAt <= Date.now()) return;
@@ -54,12 +59,15 @@ export default function VerifyEmail() {
   async function resend() {
     setError(null);
     try {
-      await api.resendCode(email.trim());
+      await api.resendCode(email.trim(), turnstile.token || undefined);
       setNote('A new code is on its way. Only the newest code works.');
       setResendAt(Date.now() + RESEND_COOLDOWN_MS);
       setNow(Date.now());
     } catch (err) {
       setError(describeAuthError(err instanceof ApiError ? err.code : undefined));
+    } finally {
+      turnstile.setToken('');
+      setCheckRound(n => n + 1);
     }
   }
 
@@ -92,8 +100,10 @@ export default function VerifyEmail() {
           </CTA>
         </div>
       </form>
+      {wait === 0 && <TurnstileWidget key={checkRound} state={turnstile} />}
       <div className="auth-links">
-        <button type="button" className="auth-link" onClick={resend} disabled={wait > 0 || !email}>
+        <button type="button" className="auth-link" onClick={resend}
+          disabled={wait > 0 || !email || !turnstileReady(turnstile)}>
           {wait > 0 ? `Send a new code in ${wait}s` : 'Send a new code'}
         </button>
         <Link className="auth-link" to="/login">Back to sign in</Link>

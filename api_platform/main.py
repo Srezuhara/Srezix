@@ -71,6 +71,10 @@ async def lifespan(app: FastAPI):
     description = sandbox.preflight()
     if sandbox.backend() == "docker":
         logger.info(f"🐳 Sandbox: {description}")
+        # The rule that keeps containers off the cloud's metadata address lives
+        # on the host, where a rebuilt server can lack it without any sign.
+        if deployment.is_production():
+            logger.info(f"🐳 Package downloads: {sandbox.check_egress()}")
     else:
         logger.warning(f"⚠️  Sandbox: {description}")
 
@@ -134,6 +138,7 @@ app = FastAPI(
     lifespan=lifespan,
     # Phase 34: off under ENV=production. The schema browser lists every
     # route, parameter and model to anyone who asks.
+    openapi_url=_deployment.openapi_url(),
     docs_url=_DOCS_URL,
     redoc_url=_REDOC_URL,
 )

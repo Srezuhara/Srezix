@@ -220,7 +220,7 @@ describe('Login', () => {
     await userEvent.type(screen.getByLabelText('Password'), 'correct horse');
     await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
     await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/projects/b1'));
-    expect(login).toHaveBeenCalledWith('a@example.com', 'correct horse');
+    expect(login).toHaveBeenCalledWith('a@example.com', 'correct horse', undefined);
   });
 
   it('an unverified account goes to the code screen, not an error', async () => {
@@ -240,6 +240,15 @@ describe('Login', () => {
     await userEvent.type(screen.getByLabelText('Password'), 'nope nope');
     await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent('do not match an account');
+  });
+
+  it('explains when the server asks for a human check', async () => {
+    vi.spyOn(api, 'login').mockRejectedValue(new ApiError(403, 'captcha_required'));
+    renderScreen('/login', <Login />);
+    await userEvent.type(screen.getByLabelText('Email'), 'a@example.com');
+    await userEvent.type(screen.getByLabelText('Password'), 'whatever-1');
+    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+    expect(await screen.findByText(/complete the human check/i)).toBeInTheDocument();
   });
 
   it('an open-redirect ?next= is ignored', async () => {

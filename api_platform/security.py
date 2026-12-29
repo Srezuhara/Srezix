@@ -165,7 +165,7 @@ def burn_password_check(password: str) -> None:
 
 # ── Tokens ────────────────────────────────────────────────────────────────────
 
-def _issue(user: dict, kind: str, lifetime: int) -> str:
+def _issue(user: dict, kind: str, lifetime: int, **extra) -> str:
     now = int(time.time())
     claims = {
         "sub": user["id"],
@@ -173,6 +173,7 @@ def _issue(user: dict, kind: str, lifetime: int) -> str:
         "typ": kind,
         "iat": now,
         "exp": now + lifetime,
+        **extra,
     }
     return jwt.encode(claims, secret_key(), algorithm=_ALGORITHM)
 
@@ -181,8 +182,10 @@ def issue_access_token(user: dict) -> str:
     return _issue(user, "access", ACCESS_TOKEN_SECONDS)
 
 
-def issue_refresh_token(user: dict) -> str:
-    return _issue(user, "refresh", REFRESH_TOKEN_SECONDS)
+def issue_refresh_token(user: dict, jti: str | None = None) -> str:
+    """`jti` names its row in `refresh_sessions`, which is what lets it be spent."""
+    extra = {"jti": jti} if jti else {}
+    return _issue(user, "refresh", REFRESH_TOKEN_SECONDS, **extra)
 
 
 DOWNLOAD_TOKEN_SECONDS = 60
@@ -218,7 +221,7 @@ def decode_token(token: str, kind: str) -> dict:
             token, secret_key(), algorithms=[_ALGORITHM],
             options={"require": ["sub", "tv", "typ", "exp", "iat"]},
         )
-    except jwt.PyJWTError as e:
+    except (jwt.PyJWTError, RecursionError) as e:
         raise InvalidToken(str(e)) from None
     if claims.get("typ") != kind:
         # A refresh token presented as an access token (or vice versa) is

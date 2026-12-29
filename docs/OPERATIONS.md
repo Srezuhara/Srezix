@@ -134,6 +134,19 @@ docker run --rm --network bridge aiautonomous-sandbox:1 python -c \
   "import urllib.request as u; u.urlopen(u.Request('http://169.254.169.254/metadata/instance?api-version=2021-02-01', headers={'Metadata': 'true'}), timeout=5)"
 ```
 
+**Package downloads have a network of their own.** `docker compose` runs an
+`egress` proxy and an internal network, `aia-installs`, with no other way out.
+The containers that download packages join only that network, and the proxy lets
+only PyPI and npm through (`docker/egress/proxy.py`). With `ENV=production` the
+API checks this at startup and refuses to start if an install container can
+reach the metadata address or anything besides the proxy.
+
+**Trusting visitor addresses.** Set the same long random `EDGE_SECRET` in the
+Vercel project's environment variables FIRST, redeploy the site, and only then
+in the server's `.env`. From then on the API believes a visitor address only
+when it came through the site. In the other order every visitor would share one
+rate limit until the site catches up.
+
 **Do not block `168.63.129.16` wholesale.** It is Azure's other platform
 address, and containers use it as their DNS server: blocking it breaks every
 package install. If you ever restrict it, leave port 53 open.

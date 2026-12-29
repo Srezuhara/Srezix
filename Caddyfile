@@ -39,6 +39,13 @@
 
 	log {
 		output stdout
-		format json
+		# Tokens and secrets that Caddy does not hide by itself.
+		format filter {
+			wrap json
+			fields {
+				request>headers>Sec-Websocket-Protocol delete
+				request>headers>X-Srezix-Edge delete
+			}
+		}
 	}
 }

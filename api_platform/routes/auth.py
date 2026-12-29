@@ -35,13 +35,16 @@ user holds, in every tab.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr, Field
 
 from api_platform import database as db
@@ -115,6 +118,8 @@ class VerifyBody(BaseModel):
 class LoginBody(BaseModel):
     email: EmailStr
     password: str = Field(..., max_length=200)
+    #: Asked for only after many failed sign-ins (`captcha_required`).
+    turnstile_token: str | None = Field(default=None, max_length=2048)
 
 
 class ResetBody(BaseModel):
@@ -141,12 +146,21 @@ def _send_in_background(tasks: BackgroundTasks, to: str, message: tuple[str, str
     tasks.add_task(_send)
 
 
+def _mail_daily_cap() -> int:
+    """Most codes the whole site emails in 24 hours (the mailbox has a limit)."""
+    try:
+        return max(1, int(os.getenv("MAIL_DAILY_CAP", "300")))
+    except ValueError:
+        return 300
+
+
 def _issue_code(tasks: BackgroundTasks, user: dict, purpose: str) -> bool:
     code = new_code()
     if not db.issue_auth_code(user["id"], purpose,
                               code_hash(user["id"], purpose, code), CODE_TTL_SECONDS,
                               min_interval=_CODE_MIN_INTERVAL,
-                              hourly_cap=_CODE_HOURLY_CAP):
+                              hourly_cap=_CODE_HOURLY_CAP,
+                              site_daily_cap=_mail_daily_cap()):
         return False
     template = mailer.verification_email if purpose == VERIFY else mailer.reset_email
     _send_in_background(tasks, user["email"], template(code, CODE_TTL_SECONDS))
@@ -165,6 +179,12 @@ def _may_send_notice(email: str) -> bool:
     with _notice_lock:
         last = _notice_sent.get(email)
         if last is not None and now - last < 3600:
+            return False
+        # The whole site's notices share a daily budget, like the codes do.
+        for old in [e for e, t in _notice_sent.items() if now - t > 86400]:
+            del _notice_sent[old]
+        if len(_notice_sent) >= max(1, _mail_daily_cap() // 3):
+            logger.error("✉️  Daily budget for account notices is spent; not sending")
             return False
         _notice_sent[email] = now
         return True
@@ -235,21 +255,30 @@ def _prune_tab_cookies(request: Request | None, response: Response,
         response.delete_cookie(name, path="/auth")
 
 
+def _new_refresh_token(user: dict, family: str | None) -> str:
+    """A refresh token that works once, recorded in its sign-in's family."""
+    jti = secrets.token_hex(16)
+    db.create_refresh_session(jti, family or secrets.token_hex(16), user["id"],
+                              int(time.time()) + REFRESH_TOKEN_SECONDS)
+    return issue_refresh_token(user, jti)
+
+
 def _logged_in(response: Response, user: dict, tab_id: str | None = None,
-               request: Request | None = None) -> dict:
+               request: Request | None = None, family: str | None = None) -> dict:
+    refresh_token = _new_refresh_token(user, family)
     if tab_id:
         _prune_tab_cookies(request, response, _cookie_name(tab_id))
         # A session cookie (no max-age): this tab's sign-in ends with the
         # browser. The token inside still expires at REFRESH_TOKEN_SECONDS.
         response.set_cookie(
-            _cookie_name(tab_id), issue_refresh_token(user),
+            _cookie_name(tab_id), refresh_token,
             httponly=True, secure=COOKIE_SECURE, samesite="strict", path="/auth",
         )
         # Drop the shared cookie an older version of the site left behind.
         response.delete_cookie(REFRESH_COOKIE, path="/auth")
     else:
         response.set_cookie(
-            REFRESH_COOKIE, issue_refresh_token(user),
+            REFRESH_COOKIE, refresh_token,
             max_age=REFRESH_TOKEN_SECONDS, httponly=True, secure=COOKIE_SECURE,
             samesite="strict", path="/auth",
         )
@@ -288,13 +317,21 @@ def _require_human(request: Request, token: str | None) -> None:
 
 class _LoginThrottle:
     """
-    Failed sign-ins per account, in this process (security review 2026-12-15).
+    Failed sign-ins, in this process (security reviews 2026-12-15, 2026-12-29).
 
-    `AUTH_LOGIN_FAILURES` failures inside `AUTH_LOGIN_WINDOW` seconds lock
-    that address out until the oldest failure ages out of the window. Keyed
-    by the lower-cased address whether or not an account exists. In memory on
-    purpose: one API process serves the site, a restart forgetting the count
-    is the safe direction for real people, and the per-IP limit still stands.
+    Two counts over `AUTH_LOGIN_WINDOW` seconds:
+
+      * per account AND visitor address, `AUTH_LOGIN_FAILURES`: past it that
+        address must wait. It used to be per account alone, which let anyone
+        keep any account locked by typing wrong passwords for it.
+      * per account, `AUTH_LOGIN_ACCOUNT_FAILURES`: a guesser spread over many
+        addresses. Past it a sign-in also needs a solved human check, which
+        the account's owner can do and a script cannot, so nobody is locked out.
+
+    Keyed by the lower-cased address whether or not an account exists. A guess
+    is counted BEFORE the password is checked, so guesses sent together cannot
+    all pass on the same count. In memory on purpose: one API process serves
+    the site, and a restart forgetting the count is the safe direction.
     """
 
     _MAX_KEYS = 50_000
@@ -304,16 +341,16 @@ class _LoginThrottle:
         self._lock = threading.Lock()
 
     @staticmethod
-    def _limits() -> tuple[int, int]:
+    def _setting(name: str, default: int) -> int:
         try:
-            n = max(1, int(os.getenv("AUTH_LOGIN_FAILURES", "10")))
+            return max(1, int(os.getenv(name, str(default))))
         except ValueError:
-            n = 10
-        try:
-            window = max(1, int(os.getenv("AUTH_LOGIN_WINDOW", "900")))
-        except ValueError:
-            window = 900
-        return n, window
+            return default
+
+    @staticmethod
+    def _keys(email: str, address: str) -> tuple[str, str]:
+        account = email.strip().lower()
+        return f"{account}|{address}", account
 
     def _recent(self, key: str, now: float, window: int) -> list[float]:
         times = [t for t in self._fails.get(key, []) if now - t < window]
@@ -323,24 +360,19 @@ class _LoginThrottle:
             self._fails.pop(key, None)
         return times
 
-    def retry_after(self, email: str) -> int:
-        """Seconds until this address may try again; 0 when it may now."""
-        n, window = self._limits()
+    def begin(self, email: str, address: str) -> int:
+        """Count this attempt. Seconds to wait when it is refused, else 0."""
+        n = self._setting("AUTH_LOGIN_FAILURES", 10)
+        window = self._setting("AUTH_LOGIN_WINDOW", 900)
         now = time.monotonic()
         with self._lock:
-            times = self._recent(email.strip().lower(), now, window)
-            if len(times) < n:
-                return 0
-            return max(1, int(window - (now - times[-n])) + 1)
-
-    def failed(self, email: str) -> None:
-        n, window = self._limits()
-        now = time.monotonic()
-        key = email.strip().lower()
-        with self._lock:
-            times = self._recent(key, now, window)
-            times.append(now)
-            self._fails[key] = times[-n:]
+            pair, account = self._keys(email, address)
+            times = self._recent(pair, now, window)
+            if len(times) >= n:
+                return max(1, int(window - (now - times[-n])) + 1)
+            self._fails[pair] = times + [now]
+            most = self._setting("AUTH_LOGIN_ACCOUNT_FAILURES", 50)
+            self._fails[account] = (self._recent(account, now, window) + [now])[-most:]
             if len(self._fails) > self._MAX_KEYS:
                 # Drop the stalest addresses; a flood of made-up ones must
                 # not grow this without bound. Down to 90%, so the sort runs
@@ -349,10 +381,29 @@ class _LoginThrottle:
                 for stale in sorted(self._fails, key=lambda k: self._fails[k][-1])[
                         : len(self._fails) - keep]:
                     self._fails.pop(stale, None)
+            return 0
 
-    def succeeded(self, email: str) -> None:
+    def needs_human(self, email: str) -> bool:
+        """True when this account has had too many failures from everywhere."""
+        window = self._setting("AUTH_LOGIN_WINDOW", 900)
         with self._lock:
-            self._fails.pop(email.strip().lower(), None)
+            times = self._recent(self._keys(email, "")[1], time.monotonic(), window)
+            return len(times) >= self._setting("AUTH_LOGIN_ACCOUNT_FAILURES", 50)
+
+    def undo(self, email: str, address: str) -> None:
+        """Take back the count `begin` made: it was not a wrong password."""
+        with self._lock:
+            for key in self._keys(email, address):
+                times = self._fails.get(key, [])[:-1]
+                if times:
+                    self._fails[key] = times
+                else:
+                    self._fails.pop(key, None)
+
+    def succeeded(self, email: str, address: str) -> None:
+        self.undo(email, address)
+        with self._lock:
+            self._fails.pop(self._keys(email, address)[0], None)
 
     def reset(self) -> None:
         with self._lock:
@@ -413,6 +464,7 @@ def verify_email(request: Request, body: VerifyBody, response: Response,
 @router.post("/resend-code", status_code=202)
 @per_visitor(code_limit)
 def resend_code(request: Request, body: EmailBody, tasks: BackgroundTasks):
+    _require_human(request, body.turnstile_token)
     user = db.get_user_by_email(body.email)
     if user and not user["disabled"] and not user["email_verified_at"]:
         _issue_code(tasks, user, VERIFY)
@@ -423,23 +475,24 @@ def resend_code(request: Request, body: EmailBody, tasks: BackgroundTasks):
 @per_visitor(login_limit)
 def login(request: Request, body: LoginBody, response: Response,
           tasks: BackgroundTasks, x_tab_id: str | None = Header(default=None)):
-    # Security review 2026-12-15 (F7): the per-address limit cannot stop a
-    # password guesser with many addresses, so each ACCOUNT gets its own
-    # ceiling of failures too. Checked first, and for unknown addresses
-    # alike, so a refusal says nothing about whether the account exists.
-    retry = login_throttle.retry_after(body.email)
+    # See `_LoginThrottle`. Unknown addresses are treated alike, so a refusal
+    # says nothing about whether the account exists.
+    address = visitor_ip(request)
+    human_needed = turnstile.enabled() and login_throttle.needs_human(body.email)
+    retry = login_throttle.begin(body.email, address)
     if retry:
         raise HTTPException(status_code=429, detail="rate_limited",
                             headers={"Retry-After": str(retry)})
+    if human_needed and not turnstile.verify(body.turnstile_token, address):
+        login_throttle.undo(body.email, address)
+        raise HTTPException(status_code=403, detail="captcha_required")
     creds = db.get_user_credentials(body.email)
     if not creds:
         burn_password_check(body.password)
-        login_throttle.failed(body.email)
         raise HTTPException(status_code=401, detail="invalid_credentials")
     if not verify_password(body.password, creds["password_hash"]):
-        login_throttle.failed(body.email)
         raise HTTPException(status_code=401, detail="invalid_credentials")
-    login_throttle.succeeded(body.email)
+    login_throttle.succeeded(body.email, address)
     if creds["disabled"]:
         raise HTTPException(status_code=403, detail="account_disabled")
     if not creds["email_verified_at"]:
@@ -471,9 +524,18 @@ def refresh(
             or int(user["token_version"]) != int(claims["tv"])):
         response.delete_cookie(name, path="/auth")
         raise HTTPException(status_code=401, detail="not_authenticated")
-    # Rotate the cookie on every refresh, so an active session never expires
-    # and a stolen-then-stale cookie stops working at its original deadline.
-    return _logged_in(response, user, tab, request)
+    # Each refresh token works once. A second use means two parties hold the
+    # same token and the server cannot tell which one is the thief, so that
+    # sign-in ends for both.
+    jti = claims.get("jti") or "legacy-" + hashlib.sha256(token.encode()).hexdigest()[:32]
+    family = db.spend_refresh_session(jti, user["id"], int(claims["exp"]),
+                                      unknown_ok="jti" not in claims)
+    if family is None:
+        logger.warning(f"🔐 A used or unknown refresh token was refused for {user['id']}")
+        response = JSONResponse(status_code=401, content={"detail": "not_authenticated"})
+        response.delete_cookie(name, path="/auth")
+        return response
+    return _logged_in(response, user, tab, request, family)
 
 
 @router.post("/logout")
@@ -489,6 +551,7 @@ def logout(
         claims = decode_token(token, "refresh")
         # Every session this user holds ends here, not only this tab's.
         db.bump_token_version(claims["sub"])
+        db.delete_refresh_sessions(claims["sub"])
     except InvalidToken:
         pass
     response.delete_cookie(name, path="/auth")

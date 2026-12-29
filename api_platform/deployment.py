@@ -65,6 +65,11 @@ def docs_urls() -> tuple[str | None, str | None]:
     return "/docs", "/redoc"
 
 
+def openapi_url() -> str | None:
+    """Off in production with the pages above: it is the same map, as JSON."""
+    return None if is_production() else "/openapi.json"
+
+
 class UnsafeProductionConfig(RuntimeError):
     """`ENV=production` with a setting that would serve real users unsafely."""
 
@@ -93,6 +98,11 @@ def production_problems() -> list[str]:
     if backend != "docker":
         problems.append(f"SANDBOX_BACKEND={backend!r}: generated code would run "
                         "on the host. Production requires the docker backend.")
+
+    # gVisor is what stands between generated code and the server's kernel.
+    if os.getenv("SANDBOX_RUNTIME", "").strip() != "runsc":
+        problems.append("SANDBOX_RUNTIME is not runsc: generated code would "
+                        "talk to the host's kernel directly.")
 
     # Without it the refresh cookie is sent over plain HTTP.
     if not _truthy("COOKIE_SECURE"):

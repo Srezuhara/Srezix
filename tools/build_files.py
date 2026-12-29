@@ -143,7 +143,7 @@ def purge_escaping_links(root: str | os.PathLike) -> int:
     return removed
 
 
-def special_files(root: str | os.PathLike) -> list[Path]:
+def special_files(root: str | os.PathLike, sizes: dict | None = None) -> list[Path]:
     """FIFOs, sockets and device nodes under `root`. Never follows a link.
 
     No generated app needs one to be handed over, and each is a trap for a
@@ -157,13 +157,20 @@ def special_files(root: str | os.PathLike) -> list[Path]:
     for dirpath, _dirnames, filenames in _walk_strict(base):
         for name in filenames:
             p = Path(dirpath) / name
-            mode = os.lstat(p).st_mode
+            st = os.lstat(p)
+            mode = st.st_mode
+            if sizes is not None:
+                kind = "packages" if "node_modules" in p.parts else "files"
+                # The space it takes, so a sparse file is not counted as full.
+                used = getattr(st, "st_blocks", None)
+                sizes[kind] = sizes.get(kind, 0) + (
+                    st.st_size if used is None else used * 512)
             if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode) or stat.S_ISDIR(mode)):
                 found.append(p)
     return found
 
 
-def purge_unsafe(root: str | os.PathLike) -> int:
+def purge_unsafe(root: str | os.PathLike, sizes: dict | None = None) -> int:
     """
     What runs after every sandboxed program exits: escaping links and special
     files are deleted. Links INSIDE the build stay (`node_modules/.bin`).
@@ -172,7 +179,7 @@ def purge_unsafe(root: str | os.PathLike) -> int:
     """
     removed = purge_escaping_links(root)
     specials = 0
-    for p in special_files(root):
+    for p in special_files(root, sizes):
         p.unlink()
         specials += 1
     if specials:

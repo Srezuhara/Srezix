@@ -866,13 +866,14 @@ export const api = {
     verifyEmail: (email: string, code: string) =>
         signIn('/auth/verify-email', { email, code }),
 
-    resendCode: (email: string) =>
+    resendCode: (email: string, turnstile_token?: string) =>
         fetchAPI<{ message: string }>('/auth/resend-code', {
-            method: 'POST', body: JSON.stringify({ email }),
+            method: 'POST', body: JSON.stringify({ email, turnstile_token }),
         }),
 
-    login: (email: string, password: string) =>
-        signIn('/auth/login', { email, password }),
+    // The token is asked for only after many failed sign-ins (`captcha_required`).
+    login: (email: string, password: string, turnstile_token?: string) =>
+        signIn('/auth/login', { email, password, turnstile_token }),
 
     logout: async () => {
         try {

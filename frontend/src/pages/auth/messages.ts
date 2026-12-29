@@ -11,6 +11,8 @@ export function describeAuthError(code: string | undefined): string {
       return 'Verify your email address first — we have sent you a new code.';
     case 'captcha_failed':
       return 'The human check did not pass. Complete it again, or reload the page if it will not load.';
+    case 'captcha_required':
+      return 'There have been many failed sign-ins to this account. Complete the human check below, then sign in again.';
     case 'rate_limited':
       return 'Too many attempts from here. Wait a little and try again.';
     default:

@@ -754,22 +754,131 @@ print("SANDBOX-ENV-READY", json.dumps(failed))
 """
 
 
+def _mb(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default)))) * 1024 * 1024
+    except ValueError:
+        return default * 1024 * 1024
+
+
+class _DiskGuard:
+    """
+    Stops a container before it fills the disk (security scan 2026-12-29).
+
+    Memory, CPU and processes are limited by Docker; the space a program takes
+    in its own build folder is not, and that folder is on the same disk as the
+    platform's database. So the free space is watched while the container runs,
+    and the container is killed under `SANDBOX_MIN_FREE_MB`.
+    """
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._floor = _mb("SANDBOX_MIN_FREE_MB", 1024)
+        self._stop = threading.Event()
+        self.tripped = False
+
+    def _free(self) -> int:
+        import shutil
+        try:
+            return shutil.disk_usage(_output_dir()).free
+        except OSError:
+            return self._floor                      # cannot tell: do not kill
+
+    def _watch(self) -> None:
+        while not self._stop.wait(1.0):
+            if self._free() < self._floor:
+                self.tripped = True
+                logger.error(f"🛑 The disk is nearly full: stopping {self._name}")
+                try:
+                    _docker(["kill", self._name], timeout=30)
+                except Exception:
+                    pass
+                return
+
+    def __enter__(self) -> "_DiskGuard":
+        if self._free() < self._floor:
+            raise SandboxError("the disk is nearly full; not starting a container")
+        threading.Thread(target=self._watch, daemon=True).start()
+        return self
+
+    def __exit__(self, kind, _exc, _tb) -> None:
+        self._stop.set()
+        if self.tripped and kind is None:
+            raise SandboxError("stopped: the disk was nearly full")
+
+
+def _install_network() -> tuple[str, dict[str, str]]:
+    """
+    `(network, environment)` for the containers that download packages.
+
+    `SANDBOX_INSTALL_NETWORK` names a Docker network with no way out except
+    `SANDBOX_INSTALL_PROXY`, which lets only the package registries through
+    (docker/egress/proxy.py). Unset, for development, it is Docker's bridge.
+    """
+    network = os.getenv("SANDBOX_INSTALL_NETWORK", "").strip()
+    if not network:
+        return "bridge", {}
+    proxy = os.getenv("SANDBOX_INSTALL_PROXY", "").strip()
+    if not re.fullmatch(r"[a-zA-Z0-9][\w.-]*", network) or not proxy:
+        raise SandboxError("SANDBOX_INSTALL_NETWORK needs a network name and "
+                           "SANDBOX_INSTALL_PROXY")
+    return network, {k: proxy for k in ("HTTPS_PROXY", "https_proxy",
+                                        "npm_config_https_proxy")}
+
+
+#: Connects from an install container to what it must not reach.
+_EGRESS_TEST = r"""
+import socket
+for host, port in (("169.254.169.254", 80), ("1.1.1.1", 443)):
+    try:
+        socket.create_connection((host, port), timeout=2).close()
+        print("OPEN", host)
+    except OSError:
+        print("CLOSED", host)
+"""
+
+
+def check_egress() -> str:
+    """
+    What an install container can reach, checked rather than assumed.
+
+    Raises when it reaches the cloud's metadata address, which hands out the
+    machine's credentials, or (with an install network configured) anything
+    besides the proxy.
+    """
+    locked = bool(os.getenv("SANDBOX_INSTALL_NETWORK", "").strip())
+    r = _platform_container("egress", [_BASE_PYTHON, "-I", "-c", _EGRESS_TEST],
+                            mounts=[], network=True, timeout=60,
+                            what="the egress check")
+    seen = (r.stdout or "").split()
+    if len(seen) != 4:
+        raise SandboxError(f"the egress check did not run: {(r.stderr or '')[-300:]}")
+    reached = [seen[i + 1] for i in (0, 2) if seen[i] == "OPEN"]
+    if "169.254.169.254" in reached or (locked and reached):
+        raise SandboxError(f"install containers can reach {', '.join(reached)}; see "
+                           "docs/OPERATIONS.md")
+    return "registries only" if locked else "metadata address blocked"
+
+
 def _platform_container(step: str, argv: list[str], *, mounts: list[str],
                         network: bool, timeout: float, what: str,
                         env: Mapping[str, str] | None = None,
                         workdir: str | None = None) -> subprocess.CompletedProcess:
     """Run one of THIS module's own scripts in a limited, named container."""
     name = f"aia-env-{step}-{uuid.uuid4().hex[:8]}"
+    online, proxied = _install_network() if network else ("none", {})
     cmd = ["run", "--rm", *_runtime_args(), "--name", name, "--label", _LABEL,
-           "--init", *_limits(), "--network", "bridge" if network else "none"]
+           "--init", *_limits(), "--network", online]
     for m in mounts:
         cmd += ["--mount", m]
     if workdir:
         cmd += ["-w", workdir]
-    for k, v in {"HOME": "/tmp", "PIP_CONFIG_FILE": "/dev/null", **(env or {})}.items():
+    for k, v in {"HOME": "/tmp", "PIP_CONFIG_FILE": "/dev/null", **proxied,
+                 **(env or {})}.items():
         cmd += ["-e", f"{k}={v}"]
     try:
-        return _docker([*cmd, IMAGE, *argv], timeout=timeout)
+        with _DiskGuard(name):
+            return _docker([*cmd, IMAGE, *argv], timeout=timeout)
     except BaseException as e:
         # Killing the CLI leaves the container installing packages, with the
         # network on, for as long as it likes. Stop it, and turn a timeout into
@@ -1141,7 +1250,8 @@ def _docker_run(args, *, timeout, cwd, env_extra, shell, network, project,
         kwargs.setdefault("errors", "replace")
 
     try:
-        proc = subprocess.run(cmd, timeout=timeout, **kwargs)
+        with _DiskGuard(name):
+            proc = subprocess.run(cmd, timeout=timeout, **kwargs)
     except BaseException:
         # Killing the docker CLI does not stop the container. Stop it here, or
         # a generated program that never exits keeps running after the harness
@@ -1167,17 +1277,30 @@ def _docker_run(args, *, timeout, cwd, env_extra, shell, network, project,
         # that (`chmod 0311 .`, or folders nested past the recursion limit), so
         # its link to the server's environment reached the ZIP. It is moved out
         # of reach instead, and the call fails.
-        from tools.build_files import purge_unsafe, quarantine
+        from tools.build_files import delete_tree, purge_unsafe, quarantine
         unchecked = []
+        oversize = []
         for host, _cont, readonly in plan.mounts:
             if not readonly and Path(host).is_dir():
+                sizes: dict = {}
                 try:
-                    purge_unsafe(host)
+                    purge_unsafe(host, sizes)
+                    if (sizes.get("files", 0) > _mb("SANDBOX_MAX_BUILD_MB", 300)
+                            or sum(sizes.values()) > _mb("SANDBOX_MAX_TOTAL_MB", 1500)):
+                        # Deleted, not set aside: the space is the problem.
+                        logger.error(f"🛑 {host} grew to {sizes}: deleting it")
+                        oversize.append(Path(host).name)
+                        moved = quarantine(host)
+                        if moved:
+                            delete_tree(moved)
                 except Exception as e:
                     logger.error(f"🔒 {host} could not be checked: "
                                  f"{type(e).__name__}: {e}")
                     quarantine(host)
                     unchecked.append(Path(host).name)
+        if oversize:
+            raise SandboxError(f"{', '.join(oversize)} grew past the size limit "
+                               "during the run and was deleted")
         if unchecked:
             raise SandboxError(f"{', '.join(unchecked)} could not be checked after "
                                "the run and was removed")

@@ -229,6 +229,23 @@ class UserGroqKey(Base):
     user = relationship("User", back_populates="groq_keys")
 
 
+class RefreshSession(Base):
+    """
+    One issued refresh token. Each works once (`revoked_at` is set when it is
+    spent); tokens that follow one another from one sign-in share `family_id`.
+    Times are Unix seconds.
+    """
+    __tablename__ = "refresh_sessions"
+
+    jti = Column(String(48), primary_key=True)
+    family_id = Column(String(32), nullable=False, index=True)
+    user_id = Column(
+        String(32), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    expires_at = Column(Integer, nullable=False)
+    revoked_at = Column(Integer)
+
+
 class AuthCode(Base):
     """
     A six-digit code sent by email, to verify an address or reset a password.

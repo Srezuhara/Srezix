@@ -28,7 +28,7 @@ from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import sessionmaker
 
 from api_platform.db.models import (  # noqa: F401  (re-exported)
-    AuthCode, Base, BuildProgress, GalleryReport, Project, ProjectFile,
+    AuthCode, RefreshSession, Base, BuildProgress, GalleryReport, Project, ProjectFile,
     ProjectLineage, PROJECT_COLUMNS, User, UserGroqKey,
 )
 

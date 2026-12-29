@@ -46,6 +46,7 @@ test can lower one without re-importing the app.
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import logging
 import os
@@ -107,6 +108,19 @@ def _client_header() -> str:
     return os.getenv("FORWARDED_CLIENT_HEADER", "").strip().lower()
 
 
+def _from_our_edge(request: Request) -> bool:
+    """
+    True when the request proves it came through our own site.
+
+    `EDGE_SECRET` is shared with the site's edge (`middleware.js`), which adds
+    it to every API request as `x-srezix-edge`. Only then is the visitor header
+    evidence: anyone can dial the API host directly and write that header.
+    """
+    secret = os.getenv("EDGE_SECRET", "").strip()
+    sent = request.headers.get("x-srezix-edge", "")
+    return bool(secret) and hmac.compare_digest(sent.encode(), secret.encode())
+
+
 def visitor_ip(request: Request) -> str:
     """
     The visitor's address as the front proxy (Vercel) reported it, when
@@ -117,6 +131,8 @@ def visitor_ip(request: Request) -> str:
     hop = client_ip(request)
     name = _client_header()
     if not name:
+        return hop
+    if os.getenv("EDGE_SECRET", "").strip() and not _from_our_edge(request):
         return hop
     first = request.headers.get(name, "").split(",")[0].strip()
     try:
@@ -131,7 +147,14 @@ def visitor_ip(request: Request) -> str:
 
 
 def hop_key(request: Request) -> str:
-    """The address that connected, for the outer ceiling (`per_visitor`)."""
+    """
+    The address that connected, for the outer ceiling (`per_visitor`).
+
+    A visitor address our own edge vouched for needs no ceiling shared with
+    everyone else behind that edge, so it is its own.
+    """
+    if _from_our_edge(request):
+        return f"hop:{visitor_ip(request)}"
     return f"hop:{client_ip(request)}"
 
 
@@ -182,8 +205,11 @@ def per_visitor(limit_fn):
     The decorator every address-keyed route uses.
     """
     def decorate(fn):
-        fn = limiter.limit(lambda: _scaled(limit_fn()), key_func=hop_key)(fn)
-        return limiter.limit(limit_fn)(fn)
+        # The visitor's own limit is checked FIRST. The other way round, a
+        # visitor already over their limit kept spending the ceiling everyone
+        # behind the same edge shares, and one script locked out new visitors.
+        fn = limiter.limit(limit_fn)(fn)
+        return limiter.limit(lambda: _scaled(limit_fn()), key_func=hop_key)(fn)
     return decorate
 
 
@@ -240,6 +266,11 @@ def login_limit() -> str:
     address is a normal thing for real people to be behind.
     """
     return os.getenv("AUTH_RATE_LOGIN", "30/hour")
+
+
+def download_limit() -> str:
+    """Each download compresses a whole build."""
+    return os.getenv("DOWNLOAD_RATE", "60/hour")
 
 
 def code_limit() -> str:

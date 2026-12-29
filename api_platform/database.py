@@ -34,17 +34,21 @@ What deliberately did NOT change
 
 import logging
 import os
+import secrets
 import sqlite3
 import threading
+import time
 from uuid import uuid4
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import delete, func, insert, select, text, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from api_platform.db import (
     AuthCode, Base, BuildProgress, GalleryReport, Project, ProjectFile,
+    RefreshSession,
     ProjectLineage, PROJECT_COLUMNS, User, UserGroqKey, dispose_all, get_engine,
     session_scope,
 )
@@ -1221,6 +1225,7 @@ def delete_user(user_id: str) -> list[dict]:
             | GalleryReport.lineage_id.in_(lineage_ids)))
         s.execute(delete(ProjectLineage).where(ProjectLineage.owner_id == user_id))
         s.execute(delete(AuthCode).where(AuthCode.user_id == user_id))
+        s.execute(delete(RefreshSession).where(RefreshSession.user_id == user_id))
         s.execute(delete(UserGroqKey).where(UserGroqKey.user_id == user_id))
         s.execute(delete(User).where(User.id == user_id))
     return [{"build_id": b, "output_path": p} for b, p in owned]
@@ -1382,7 +1387,8 @@ _auth_code_lock = threading.Lock()
 
 
 def issue_auth_code(user_id: str, purpose: str, code_hash: str, ttl_seconds: int,
-                    *, min_interval: int, hourly_cap: int) -> bool:
+                    *, min_interval: int, hourly_cap: int,
+                    site_daily_cap: int | None = None) -> bool:
     """
     `create_auth_code`, if the address may be sent another one now.
 
@@ -1393,6 +1399,10 @@ def issue_auth_code(user_id: str, purpose: str, code_hash: str, ttl_seconds: int
         if count_recent_codes(user_id, purpose, min_interval) >= 1:
             return False
         if count_recent_codes(user_id, purpose, 3600) >= hourly_cap:
+            return False
+        if site_daily_cap is not None and _codes_since(86400) >= site_daily_cap:
+            logger.error(f"✉️  The site's daily email budget ({site_daily_cap}) is "
+                         "spent; no more codes are sent until it frees up")
             return False
         create_auth_code(user_id, purpose, code_hash, ttl_seconds)
         return True
@@ -1471,6 +1481,69 @@ def _check_auth_code(user_id: str, purpose: str, matches, max_attempts: int,
         if row.attempts >= max_attempts:
             row.consumed_at = now.isoformat()
         return False
+
+
+def _codes_since(seconds: int) -> int:
+    """How many codes the whole site issued in the last `seconds`."""
+    since = (utcnow() - timedelta(seconds=seconds)).isoformat()
+    with session_scope() as s:
+        return s.execute(select(func.count()).select_from(AuthCode)
+                         .where(AuthCode.created_at >= since)).scalar_one()
+
+
+# ── Refresh tokens that work once ─────────────────────────────────────────────
+
+#: A token spent this recently is accepted again: the browser's first request
+#: can succeed here while its answer is lost on the way back.
+REFRESH_REUSE_GRACE_SECONDS = 30
+
+
+def create_refresh_session(jti: str, family_id: str, user_id: str,
+                           expires_at: int) -> None:
+    with session_scope() as s:
+        s.add(RefreshSession(jti=jti, family_id=family_id, user_id=user_id,
+                             expires_at=expires_at))
+
+
+def spend_refresh_session(jti: str, user_id: str, expires_at: int, *,
+                          unknown_ok: bool = False) -> str | None:
+    """
+    Use a refresh token: its family, or None when it must be refused.
+
+    A token already used (outside the grace period) ends its whole family.
+    `unknown_ok` is for tokens issued before the table existed: recorded as
+    used the first time they are seen.
+    """
+    now = int(time.time())
+    with session_scope() as s:
+        if unknown_ok:
+            s.execute(sqlite_insert(RefreshSession).values(
+                jti=jti, family_id=secrets.token_hex(16), user_id=user_id,
+                expires_at=expires_at).on_conflict_do_nothing())
+        spent = s.execute(
+            update(RefreshSession)
+            .where(RefreshSession.jti == jti, RefreshSession.user_id == user_id,
+                   RefreshSession.revoked_at.is_(None))
+            .values(revoked_at=now)
+            .execution_options(synchronize_session=False))
+        row = s.execute(select(RefreshSession.family_id, RefreshSession.revoked_at)
+                        .where(RefreshSession.jti == jti,
+                               RefreshSession.user_id == user_id)).first()
+        if row is None:
+            return None
+        if spent.rowcount == 1 or now - row.revoked_at <= REFRESH_REUSE_GRACE_SECONDS:
+            return row.family_id
+        # Without rows, every token of the family is unknown, so refused.
+        s.execute(delete(RefreshSession).where(RefreshSession.family_id == row.family_id))
+        return None
+
+
+def delete_refresh_sessions(user_id: str | None = None) -> int:
+    """Forget one user's sessions, or (no user) every expired one."""
+    gone = (RefreshSession.user_id == user_id if user_id
+            else RefreshSession.expires_at < int(time.time()))
+    with session_scope() as s:
+        return s.execute(delete(RefreshSession).where(gone)).rowcount
 
 
 def count_recent_codes(user_id: str, purpose: str, seconds: int) -> int:

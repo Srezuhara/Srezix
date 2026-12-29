@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from api_platform import database as db
 from api_platform.deps import is_admin, project_for, require_admin, require_key, require_verified
@@ -341,7 +341,7 @@ class RebuildRequest(BaseModel):
       found wrong (`tools/failure_brief.py`), and is a refine underneath: a new
       version in the same project, gated against the failed one.
     """
-    custom_prompt: str = ""
+    custom_prompt: str = Field(default="", max_length=2000)
     mode: Literal["auto", "repair", "fresh"] = "auto"
 
 

@@ -8,6 +8,8 @@ import { useAuth } from '../../auth/useAuth';
 import { safeNext } from '../../auth/next';
 import { Alert, AuthLayout, Field, PasswordField } from './AuthLayout';
 import { describeAuthError } from './messages';
+import { TurnstileWidget, turnstileReady, useTurnstile }
+  from '../../components/shared/Turnstile';
 
 export default function Login() {
   const [params] = useSearchParams();
@@ -19,6 +21,10 @@ export default function Login() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 0 until the server asks for a human check. A token works once, so each
+  // refusal mounts a fresh widget.
+  const [checkRound, setCheckRound] = useState(0);
+  const turnstile = useTurnstile();
 
   if (status === 'authenticated') return <Navigate to={next} replace />;
 
@@ -27,7 +33,7 @@ export default function Login() {
     setError(null);
     setBusy(true);
     try {
-      await api.login(email.trim(), password);
+      await api.login(email.trim(), password, turnstile.token || undefined);
       navigate(next, { replace: true });
     } catch (err) {
       const code = err instanceof ApiError ? err.code : undefined;
@@ -35,6 +41,10 @@ export default function Login() {
         // They proved the password; the server has already sent a fresh code.
         navigate(`/verify?email=${encodeURIComponent(email.trim())}&sent=1`, { replace: true });
         return;
+      }
+      if (code === 'captcha_required' || checkRound > 0) {
+        turnstile.setToken('');
+        setCheckRound(n => n + 1);
       }
       setError(describeAuthError(code));
     } finally {
@@ -64,8 +74,9 @@ export default function Login() {
           value={password} onChange={e => setPassword(e.target.value)} invalid={!!error}
         />
         {error && <Alert kind="error">{error}</Alert>}
+        {checkRound > 0 && <TurnstileWidget key={checkRound} state={turnstile} />}
         <div className="auth-submit">
-          <CTA type="submit" disabled={busy || !email || !password} icon={<ArrowRight size={14} />}>
+          <CTA type="submit" disabled={busy || !email || !password || (checkRound > 0 && !turnstileReady(turnstile))} icon={<ArrowRight size={14} />}>
             {busy ? 'Signing in…' : 'Sign in'}
           </CTA>
         </div>

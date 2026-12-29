@@ -53,6 +53,13 @@ services:
       # address so a forged header buys nothing (api_platform/ratelimit.py).
       # A request without the header is keyed exactly as before.
       FORWARDED_CLIENT_HEADER: ${FORWARDED_CLIENT_HEADER:-x-vercel-forwarded-for}
+      # Package downloads run on a network with no way out but this proxy,
+      # which lets only PyPI and npm through (docker/egress/proxy.py). By
+      # address: a gVisor container cannot use Docker's name server.
+      SANDBOX_INSTALL_NETWORK: aia-installs
+      SANDBOX_INSTALL_PROXY: http://10.213.77.2:8080
+    depends_on:
+      - egress
     volumes:
       - ${HOST_OUTPUT_DIR:-/srv/aiautonomous/generated_projects}:${HOST_OUTPUT_DIR:-/srv/aiautonomous/generated_projects}
       - ${HOST_TMP_DIR:-/srv/aiautonomous/tmp}:${HOST_TMP_DIR:-/srv/aiautonomous/tmp}
@@ -72,6 +79,27 @@ services:
       options:
         max-size: "20m"
         max-file: "5"
+
+  egress:
+    image: python:3.11-alpine
+    restart: unless-stopped
+    command: ["python", "-I", "/proxy.py"]
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    volumes:
+      - ./docker/egress/proxy.py:/proxy.py:ro
+    networks:
+      outbound:
+      installs:
+        ipv4_address: 10.213.77.2
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
 
   caddy:
     image: caddy:2-alpine
@@ -98,6 +126,14 @@ services:
 
 networks:
   edge:
+  outbound:
+  # `internal`: Docker gives it no route to the outside at all.
+  installs:
+    name: aia-installs
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.213.77.0/24
 
 volumes:
   # Caddy's certificates. Losing this volume means re-issuing them, and

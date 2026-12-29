@@ -21,15 +21,16 @@ All other functionality (SETUP.md injection, metadata.json, streaming
 response) is identical to the previous version.
 """
 
-import io
 import json
+import os
 import re
+import tempfile
 import zipfile
 from pathlib import Path
 
 from api_platform import __version__
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
@@ -42,6 +43,7 @@ from api_platform.security import (
 )
 
 _bearer = HTTPBearer(auto_error=False)
+from api_platform.ratelimit import download_limit, per_visitor
 from api_platform.runner import DOWNLOADABLE_STATUSES
 
 # Import the canonical forbidden-file set from architect so the two lists
@@ -128,8 +130,28 @@ async def create_download_link(build_id: str, user: dict = Depends(require_verif
     }
 
 
+def _zip_cap_bytes() -> int:
+    """Most a download may hold before compression. Real builds are far below."""
+    try:
+        return max(1, int(os.getenv("DOWNLOAD_MAX_MB", "200"))) * 1024 * 1024
+    except ValueError:
+        return 200 * 1024 * 1024
+
+
+def _read_and_close(f, chunk: int = 256 * 1024):
+    try:
+        while data := f.read(chunk):
+            yield data
+    finally:
+        f.close()
+
+
+# Not `async`: this compresses a whole build, which would stop the event loop,
+# and with it every other request, until it was done.
 @router.get("/{build_id}/download")
-async def download_project_zip(build_id: str, user: dict = Depends(_downloader)):
+@per_visitor(download_limit)
+def download_project_zip(request: Request, build_id: str,
+                         user: dict = Depends(_downloader)):
     """Download a completed project as a ZIP file."""
 
     project = project_for(build_id, user)
@@ -160,7 +182,8 @@ async def download_project_zip(build_id: str, user: dict = Depends(_downloader))
         )
 
     app_name    = project.get("app_name") or build_id
-    root_folder = f"{app_name}/"
+    # A folder name, never a path: the app's name is model output.
+    root_folder = (re.sub(r"[^\w\-]", "_", app_name)[:80] or "app") + "/"
 
     # ── Gather metadata ───────────────────────────────────────────────────────
     files_db = get_project_files(build_id)
@@ -200,8 +223,9 @@ async def download_project_zip(build_id: str, user: dict = Depends(_downloader))
     # ── Read or generate SETUP.md ─────────────────────────────────────────────
     setup_content = _read_or_generate_setup(output_dir, project)
 
-    # ── Build ZIP in memory ───────────────────────────────────────────────────
-    zip_buffer = io.BytesIO()
+    # ── Build the ZIP: in memory while small, on disk past 8 MB ───────────────
+    zip_buffer = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)
+    room = _zip_cap_bytes()
     file_count = 0
     skipped_forbidden = 0
 
@@ -232,6 +256,10 @@ async def download_project_zip(build_id: str, user: dict = Depends(_downloader))
                 continue
             # ── End Issue 9 fix ───────────────────────────────────────────────
 
+            room -= file_path.stat().st_size
+            if room < 0:
+                raise HTTPException(status_code=413, detail="build_too_large")
+
             arcname = root_folder + str(file_path.relative_to(output_dir))
             zf.write(file_path, arcname)
             added_arcs.add(arcname)
@@ -259,13 +287,13 @@ async def download_project_zip(build_id: str, user: dict = Depends(_downloader))
         zf.writestr(root_folder + "metadata.json", json.dumps(metadata, indent=2))
 
     # ── Stream response ───────────────────────────────────────────────────────
+    zip_size = zip_buffer.seek(0, os.SEEK_END)
     zip_buffer.seek(0)
-    zip_size  = zip_buffer.getbuffer().nbytes
     safe_name = re.sub(r"[^\w\-]", "_", app_name)
     filename  = f"{safe_name}_{build_id[:8]}.zip"
 
     return StreamingResponse(
-        zip_buffer,
+        _read_and_close(zip_buffer),
         media_type="application/zip",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',

@@ -300,6 +300,7 @@ def sweep(older_than_days: int | None = None, statuses=None,
             errors.append({"build_id": build_id, "error": str(e)})
 
     drop_quarantined(older_than_days)
+    db.delete_refresh_sessions()                    # expired ones only
     if deleted or errors:
         logger.info(f"🗂️  Retention: deleted {len(deleted)} build(s), "
                     f"{len(errors)} error(s)")
