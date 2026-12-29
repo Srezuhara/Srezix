@@ -26,10 +26,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY requirements.txt .
+# The lock, not requirements.txt: exact versions with checksums, so a rebuild
+# installs what was tested and a replaced package file is refused.
+COPY requirements.lock .
 RUN python -m venv /opt/venv \
  && /opt/venv/bin/pip install --upgrade pip \
- && /opt/venv/bin/pip install -r requirements.txt
+ && /opt/venv/bin/pip install --require-hashes -r requirements.lock
 
 # ── Runtime ──────────────────────────────────────────────────────────────────
 FROM python:3.11-slim-bookworm

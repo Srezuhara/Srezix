@@ -141,6 +141,18 @@ only PyPI and npm through (`docker/egress/proxy.py`). With `ENV=production` the
 API checks this at startup and refuses to start if an install container can
 reach the metadata address or anything besides the proxy.
 
+**Updating Python packages.** The API image installs `requirements.lock`. After
+changing `requirements.txt`, or to take security updates, remake it on Linux:
+
+```bash
+docker run --rm -v "$PWD:/w" -w /w python:3.11-slim-bookworm sh -c 'pip install -q pip-tools && \
+  pip-compile --upgrade --generate-hashes --strip-extras --no-annotate --allow-unsafe -o requirements.lock requirements.txt'
+```
+
+**Accounts that never verify.** `UNVERIFIED_ACCOUNT_HOURS=48` in `.env` makes the
+daily sweep delete sign-ups older than that whose email was never confirmed and
+which have no builds. It is off (0) unless set.
+
 **Trusting visitor addresses.** Set the same long random `EDGE_SECRET` in the
 Vercel project's environment variables FIRST, redeploy the site, and only then
 in the server's `.env`. From then on the API believes a visitor address only

@@ -26,6 +26,7 @@
 !start_server.py
 !__init__.py
 !requirements.txt
+!requirements.lock
 
 # Never, even inside an allowed directory.
 **/__pycache__

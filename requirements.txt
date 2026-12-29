@@ -22,7 +22,7 @@ slowapi==0.1.10
 # unmaintained and its bcrypt backend breaks on bcrypt 5. PyJWT, not
 # python-jose: python-jose pulls in ecdsa (CVE-2024-23342, no fix).
 bcrypt>=4.1
-PyJWT>=2.8
+PyJWT>=2.15
 email-validator>=2.0
 # Users' own Groq keys, Fernet-encrypted at rest (Phase 29). Was installed only
 # as a transitive dependency; declared so it cannot vanish.
