@@ -3815,9 +3815,11 @@ class Pipeline:
             uncomparable = getattr(self, "_uncomparable_checks", None) or {}
             if uncomparable and getattr(base, "repair", None) is not None:
                 extra["not_compared_checks"] = dict(uncomparable)
+            from tools.spa_smoke import comparable_with
             gate = regression_gate.compare(
                 base.verification,
-                getattr(result, "verification_outcomes", None),
+                comparable_with(base.verification,
+                                getattr(result, "verification_outcomes", None)),
                 route_baseline=getattr(self, "_route_baseline", None),
                 child_routes=(list(last_smoke.probes) if last_smoke is not None
                               and last_smoke.probes else None),

@@ -43,7 +43,7 @@ HARNESS_TIMEOUT = 900
 _MARKER = "<<<SPA_JSON>>>"
 
 _HARNESS = r'''
-import json, os, subprocess, sys, threading, time, urllib.request, urllib.error
+import json, os, subprocess, sys, threading, time, urllib.request, urllib.error, urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 result = {"built": False, "build_error": "", "served": False, "page": {},
@@ -204,8 +204,93 @@ except Exception as e:
     result["error"] = "playwright is not available: %s" % e
     emit(); sys.exit(0)
 
+quiet = False          # set once the page's own behaviour has been judged
+
 def record(kind, text, where=""):
+    if quiet:
+        return
     result["problems"].append({"kind": kind, "text": str(text)[:300], "where": where})
+
+SAMPLES = {"number": "3", "range": None, "email": "sample@example.com",
+           "url": "https://example.com", "date": "2030-01-15", "time": "10:30",
+           "datetime-local": "2030-01-15T10:30", "month": "2030-01", "tel": "5550100"}
+SKIP = ("checkbox", "radio", "hidden", "submit", "button", "reset", "color", "image")
+
+def look(page):
+    """The text on the page, and which view it is: its address and headings."""
+    return page.evaluate("""() => ({
+        text: document.body.innerText,
+        view: location.href + '|' + [...document.querySelectorAll('h1,h2,h3')]
+            .map(e => e.innerText).join('|')})""")
+
+def submit_once(page):
+    """Fill the first ordinary form, submit it once, and count its POSTs."""
+    forms = page.locator("form:visible")
+    for i in range(min(forms.count(), 3)):
+        form = forms.nth(i)
+        if form.locator("input[type=password], input[type=file]").count():
+            continue
+        fields = form.locator("input:visible, textarea:visible, select:visible")
+        filled, typed = 0, []
+        for j in range(min(fields.count(), 12)):
+            field = fields.nth(j)
+            tag = field.evaluate("e => e.tagName")
+            kind = (field.get_attribute("type") or "text").lower()
+            try:
+                if tag == "SELECT":
+                    if not field.input_value() and field.locator("option").count() > 1:
+                        field.select_option(index=1, timeout=2000)
+                elif kind not in SKIP and SAMPLES.get(kind, "") is not None:
+                    value = SAMPLES.get(kind, "Sample %d" % (j + 1))
+                    field.fill(value, timeout=2000)
+                    filled += 1
+                    if value.startswith("Sample "):
+                        typed.append(value)
+            except Exception:
+                continue
+        if not filled:
+            continue
+        sent, saved = [], []
+        def on_request(r):
+            if r.method == "POST":
+                sent.append(urllib.parse.urlsplit(r.url).path)
+        def on_answer(r):
+            if r.request.method == "POST" and 200 <= r.status < 300:
+                saved.append(r.url)
+        page.on("request", on_request)
+        page.on("response", on_answer)
+        before = look(page)
+        button = form.locator("button:visible:not([type=button]):not([type=reset]), "
+                              "input[type=submit]:visible")
+        if button.count():
+            button.first.click(timeout=3000)
+        else:
+            form.locator("input:visible").first.press("Enter", timeout=3000)
+        # The second save starts when the first is answered.
+        page.wait_for_timeout(600)
+        try:
+            page.wait_for_load_state("networkidle", timeout=4000)
+        except Exception:
+            pass
+        page.wait_for_timeout(400)
+        page.remove_listener("request", on_request)
+        page.remove_listener("response", on_answer)
+        result["submitted"] = {"posts": sent[:10]}
+        # Saved, and on the page only once it is reloaded? Asked of the exact
+        # text typed, on the same view, so a message or a clock cannot count.
+        hidden = [t for t in typed if t not in before["text"]]
+        if len(sent) == 1 and saved and hidden:
+            page.wait_for_timeout(1500)
+            after = look(page)
+            page.reload(wait_until="networkidle", timeout=15000)
+            page.wait_for_timeout(800)
+            again = look(page)
+            if before["view"] == after["view"] == again["view"]:
+                result["submitted"]["late"] = [
+                    t for t in hidden
+                    if t not in after["text"] and t in again["text"]]
+        return
+    result["submitted"] = {"posts": []}
 
 try:
     with sync_playwright() as p:
@@ -239,6 +324,8 @@ try:
                 record("response", "%s %s -> %d" % (r.request.method, r.url, r.status))
 
         def on_failed(r):
+            if quiet:
+                return
             record("request", "%s %s: %s" % (r.method, r.url, (r.failure or "")))
             result["problems"][-1]["answered"] = answered.get(r)
 
@@ -263,6 +350,16 @@ try:
             except Exception:
                 continue
         page.wait_for_timeout(300)
+
+        # One submit, one save. The clicks above press "Add" on an EMPTY form,
+        # which stops at its own validation, so a form that saves and a parent
+        # that saves it again was never seen. Made-up values may be refused, and
+        # that says nothing about the app: only a repeated POST is reported.
+        quiet = True
+        try:
+            submit_once(page)
+        except Exception as e:
+            result["submitted"] = {"error": str(e)[:200]}
         browser.close()
 except Exception as e:
     result["error"] = "the browser could not load the page: %s: %s" % (type(e).__name__, e)
@@ -360,6 +457,35 @@ def smoke_test_spa(root: str, timeout: int = HARNESS_TIMEOUT) -> VerificationOut
     return _judge(payload, rel_front, shapes.describe())
 
 
+def comparable_with(parent_record, outcomes):
+    """
+    `outcomes` for the regression gate, without a finding the PARENT was never
+    checked for.
+
+    The submit-once check arrived on 2026-12-29. A version verified before it
+    can hold a double save nobody looked for, and a refine that did not touch
+    the form would then read as having broken it. The stored record keeps the
+    finding; only the comparison leaves it out, and only while the parent's own
+    record does not say it was checked.
+    """
+    try:
+        ours = [o for o in outcomes or [] if isinstance(o, dict)
+                and o.get("check") == CHECK and o.get("status") == "failed"
+                and (o.get("evidence") or {}).get("submit_only")]
+        if not ours:
+            return outcomes
+        parent = (json.loads(parent_record) if isinstance(parent_record, str)
+                  else parent_record) or []
+        for o in parent:
+            if not isinstance(o, dict):
+                o = o.to_dict()
+            if o.get("check") == CHECK and (o.get("evidence") or {}).get("submit_checked"):
+                return outcomes
+        return [dict(o, status="verified") if o in ours else o for o in outcomes]
+    except Exception:
+        return outcomes
+
+
 def _judge(payload: dict, frontend: str, shape: str) -> VerificationOutcome:
     """The verdict from the harness's record. Pure; test_phase27 drives it."""
     evidence = {"spa": payload, "frontend": frontend}
@@ -418,6 +544,22 @@ def _judge(payload: dict, frontend: str, shape: str) -> VerificationOutcome:
             findings.append(text)
             fatal = fatal or "the app's backend does not start"
 
+    posts = (payload.get("submitted") or {}).get("posts") or []
+    from_submit = []
+    for path in sorted(set(posts)):
+        if posts.count(path) > 1:
+            from_submit.append(
+                f"submitting the form once sends `POST {path}` {posts.count(path)} "
+                f"times: one item is saved more than once, or the page reports an "
+                f"error for a save that worked. Only one component should send it")
+    if (payload.get("submitted") or {}).get("late"):
+        from_submit.append(
+            f"an item saved with the form (`POST {posts[0] if posts else ''}`) "
+            f"does not appear until the page is reloaded: the list is not "
+            f"loaded again after a save")
+    evidence["submit_checked"] = "submitted" in payload
+    findings += from_submit
+
     page = payload.get("page") or {}
     if not page:
         findings.append("the page never loaded")
@@ -430,6 +572,7 @@ def _judge(payload: dict, frontend: str, shape: str) -> VerificationOutcome:
               f"clicked {payload.get('clicked', 0)} button(s)")
     if payload.get("backend"):
         detail += f"; backend {payload['backend']} served /api"
+    evidence["submit_only"] = bool(from_submit) and findings == from_submit
     if findings:
         outcome = VerificationOutcome.failed(CHECK, findings, shape=shape,
                                              detail=detail, evidence=evidence)

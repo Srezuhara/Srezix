@@ -26,6 +26,7 @@ from pathlib import Path
 from agents.base_agent import BaseAgent
 from tools.file_writer import create_folder, create_file
 from tools.code_introspect import shadows_installed_package
+from tools.db_owner import OWNER_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -246,6 +247,7 @@ Return the architecture JSON object.
             )
 
         architecture = self._normalise_backend_architecture(architecture, intent)
+        self._ensure_database_owner(architecture, intent)
 
         self._scaffold(architecture)
 
@@ -317,13 +319,21 @@ Return the architecture JSON object.
                 key=lambda f: f.get("path", ""),
             )[:MAX_ROUTE_MODULES]
         }
+        # Several route modules need one shared connection, and the file that
+        # owns it was in nearly every list this cap removed. Like them it sits
+        # outside: it imports only models.py. See `tools/db_owner.py`.
+        owner_paths = {
+            f.get("path", "") for f in backend_py
+            if Path(f.get("path", "")).name.lower() in OWNER_NAMES
+        } if len(route_paths) > 1 else set()
         remaining_slots = max(0, cap - len(entry_paths))
-        keep = entry_paths | route_paths | {
+        keep = entry_paths | route_paths | owner_paths | {
             f.get("path", "")
             for f in sorted(
                 (f for f in backend_py
                  if f.get("path", "") not in entry_paths
-                 and f.get("path", "") not in route_paths),
+                 and f.get("path", "") not in route_paths
+                 and f.get("path", "") not in owner_paths),
                 key=_backend_priority,
             )[:remaining_slots]
         }
@@ -345,6 +355,29 @@ Return the architecture JSON object.
                 f"{len(keep)} files for deployability. Removed: {removed}"
             )
         return architecture
+
+    @staticmethod
+    def _ensure_database_owner(architecture: dict, intent: dict) -> None:
+        """
+        Plan `backend/database.py` when several route modules share a database
+        and no planned file provides the connection.
+
+        One `routes.py` can hold its own connection, so those plans are left
+        exactly as they are.
+        """
+        files = architecture.get("files") or []
+        backend = [f for f in files if _is_backend_python_file(f)]
+        names = {Path(f.get("path", "")).name.lower() for f in backend}
+        if (not intent.get("database") or names & set(OWNER_NAMES)
+                or "main.py" not in names
+                or sum(_is_route_module(f) for f in backend) < 2):
+            return
+        files.append({
+            "path": "backend/database.py", "type": "python",
+            "description": "The one database connection: get_db() and init_db()"})
+        architecture["files"] = files
+        logger.info("🗄️  Planned backend/database.py: several route modules share "
+                    "a database and no file provided the connection.")
 
     def _scaffold(self, architecture: dict):
         """Create all folders, placeholder files, and __init__.py for Python packages."""

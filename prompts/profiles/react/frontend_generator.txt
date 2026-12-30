@@ -35,5 +35,16 @@ THE PAGE MUST WORK ON FIRST LOAD:
 - No `window.alert`, no `document.getElementById`, no direct DOM writes.
 - No external URLs, no CDN scripts, no API keys.
 
+A CHANGE MUST SHOW AT ONCE, without reloading the page:
+- A component that saves or deletes by itself takes a callback prop and calls
+  it after the request succeeds:
+  `export default function BookForm({ onChanged })`, then
+  `await api.post('/books', book); onChanged?.()`.
+- Its parent answers by reloading whatever shows that data:
+  `const refresh = () => setRefreshKey((k) => k + 1)`, then
+  `<BookForm onChanged={refresh} />` beside `<BookList key={refreshKey} />`.
+  Totals and counts are data too: reload them in the same way.
+- Pass a prop only to a component whose signature lists it.
+
 NO STUBS — every handler you attach must do the thing it names. A button
 labelled "Add" that logs to the console is a failed file.

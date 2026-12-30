@@ -19,6 +19,7 @@ from pathlib import Path
 from agents.base_agent import BaseAgent
 from tools.file_writer import create_file, read_file
 from tools.code_introspect import find_dangling_js_imports, repair_js_import_paths
+from tools.interface_outline import context_for
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,21 @@ _ROLE_ORDER = {
 }
 
 
+def _is_frontend(file_info: dict) -> bool:
+    """
+    Whether this generator writes a planned file: by its type, or by its name.
+
+    The type is a word the architect chose. `expenseApi.js` came labelled with
+    one that is not in the list (2026-12-29), so nobody wrote it, and the page
+    shipped importing a placeholder and did not build.
+    """
+    if file_info.get("type") in FRONTEND_TYPES:
+        return True
+    return (file_info.get("type") != "python"
+            and Path(str(file_info.get("path", ""))).suffix.lower()
+            in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".css", ".html"))
+
+
 def _role_priority(file_info: dict) -> int:
     path = file_info.get("path", "")
     name = Path(path).name
@@ -112,7 +128,7 @@ class FrontendGenerator(BaseAgent):
         root = architecture.get("root_folder", "project")
         frontend_files = [
             f for f in architecture.get("files", [])
-            if f.get("type") in FRONTEND_TYPES
+            if _is_frontend(f)
         ]
 
         # ── Phase 19.2: sort by role ──────────────────────────────────────────
@@ -158,7 +174,51 @@ class FrontendGenerator(BaseAgent):
         # ── A request body the backend does not accept is rewritten ───────────
         self._reconcile_body_fields(intent, root, contract)
 
+        # ── A form that saves, and a parent that saves it again ───────────────
+        self._drop_double_saves(root)
+        # After it: a handler that no longer saves may be a plain refresh now.
+        self._join_lost_refreshes(root)
+
         return written
+
+    def _join_lost_refreshes(self, root: str) -> list[str]:
+        """
+        Pass on a refresh the parent asked for and its child ignores. See
+        `tools.lost_refresh`: no LLM, only an unambiguous shape. Never raises.
+        """
+        try:
+            import config
+            from tools.lost_refresh import repair_lost_refreshes
+            done = repair_lost_refreshes(
+                Path(config.OUTPUT_DIR) / root,
+                lambda rel, text: create_file(f"{root}/{rel}", text))
+        except Exception as e:
+            logger.warning(f"⚠️  lost-refresh check failed: {e}")
+            return []
+        for what in done:
+            logger.info(f"🔄 [refresh] {what}")
+        return done
+
+    def _drop_double_saves(self, root: str) -> list[str]:
+        """
+        Take out the parent's copy of a save its form has already made. See
+        `tools.double_save`: no LLM, and only an unambiguous shape is changed.
+        The prompt says so too; this is the part that checks. Never raises.
+        """
+        try:
+            import config
+            from tools.double_save import repair_double_saves
+            done, left = repair_double_saves(
+                Path(config.OUTPUT_DIR) / root,
+                lambda rel, text: create_file(f"{root}/{rel}", text))
+        except Exception as e:
+            logger.warning(f"⚠️  double-save check failed: {e}")
+            return []
+        for what in done:
+            logger.info(f"💾 [double save] removed: {what}")
+        for what in left:
+            logger.warning(f"💾 [double save] left alone, not a shape this can rewrite: {what}")
+        return done
 
     # ── The backend's contract, and requests that break it ────────────────────
 
@@ -495,35 +555,23 @@ Return ONLY the raw code. No markdown, no explanation."""
 
     def _gather_full_context(self, root: str, written_paths: list[str]) -> str:
         """
-        Return the first 30 lines of every already-written file, labelled by
-        relative path. This gives the LLM full import visibility.
-
-        Replaces the old _gather_context() which only showed the last 3 files
-        truncated to 800 chars each.
+        Every already-written file by name, and what each one offers: its
+        components with their props, and the requests it already sends itself.
+        See `tools.interface_outline`.
         """
         if not written_paths:
             return ""
-
-        summary = [f"Already written ({len(written_paths)} files):"]
+        files = []
         for path in written_paths:
-            summary.append(f"- {path}")
-
-        snippets = []
-        for path in written_paths[-CONTEXT_RECENT_FILES:]:
+            # Without the build's own folder: it is not a package, and a path
+            # that shows it gets imported as one.
+            shown = path[len(root) + 1:] if path.startswith(f"{root}/") else path
             try:
-                content = read_file(path)
-                lines   = content.splitlines()[:CONTEXT_HEADER_LINES]
-                header  = "\n".join(lines)
-                snippets.append(f"--- {path} (first {len(lines)} lines) ---\n{header}")
+                files.append((shown, read_file(path)))
             except Exception:
-                pass
-
-        context = "\n".join(summary)
-        if snippets:
-            context += "\n\nRecent file snippets:\n" + "\n\n".join(snippets)
-        if len(context) > CONTEXT_MAX_CHARS:
-            return context[:CONTEXT_MAX_CHARS] + "\n... [context truncated]"
-        return context
+                files.append((shown, ""))
+        return context_for(files, CONTEXT_MAX_CHARS,
+                           CONTEXT_HEADER_LINES, CONTEXT_RECENT_FILES)
 
     def _generate_file(
         self,

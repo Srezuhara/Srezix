@@ -26,6 +26,9 @@ from pathlib import Path
 from agents.base_agent import BaseAgent
 from tools.file_writer import create_file, read_file
 from tools.code_introspect import analyze_file, find_phantom_imports
+from tools.db_owner import (OWNER_NAMES, connection_contract, database_module,
+                            sqlalchemy_tables)
+from tools.interface_outline import context_for
 from tools.repair_guard import accept_python_reply, accept_rescan
 
 logger = logging.getLogger(__name__)
@@ -52,6 +55,10 @@ _ROLE_ORDER = {
     "dependencies.py": 6,
     "routes.py":       7,
     "main.py":         8,
+    # The entry point of a dashboard or a small app: it calls the others, so
+    # it is written after them. As an "unknown" file it came BEFORE its own
+    # helper and guessed at it (`analysis.load_data()`, 2026-12-29).
+    "app.py":          8,
 }
 
 
@@ -108,8 +115,22 @@ def _schema_contract(architecture: dict, file_path: str,
     return ""
 
 
+def _planned_route_modules(architecture: dict) -> list:
+    """The planned per-resource route modules, as the architect counts them."""
+    try:
+        from agents.architect import _is_route_module
+        return [f.get("path", "") for f in architecture.get("files", [])
+                if str(f.get("path", "")).replace("\\", "/")
+                .startswith("backend/") and _is_route_module(f)]
+    except Exception:
+        return []
+
+
 def _role_priority(file_info: dict) -> int:
-    name = Path(file_info.get("path", "")).name.lower()
+    path = Path(file_info.get("path", ""))
+    name = path.name.lower()
+    if "tests" in path.parts[:-1] or name.startswith("test_") or name == "conftest.py":
+        return 9                       # tests are written against finished code
     return _ROLE_ORDER.get(name, 5)  # unknown files default to middle priority
 
 
@@ -154,10 +175,10 @@ class BackendDeveloper(BaseAgent):
             description = file_info["description"]
             full_path   = f"{root}/{path}"
 
-            # Phase 19.2: rich context (headers of ALL previously written files)
+            # What ALL previously written files offer
             context = self._gather_full_context(root, written, architecture)
 
-            code = self._generate_file(
+            code = self._platform_database(architecture, path) or self._generate_file(
                 intent=intent,
                 architecture=architecture,
                 file_path=path,
@@ -190,6 +211,31 @@ class BackendDeveloper(BaseAgent):
         self._validate_requirements(root, written)
 
         return written
+
+    @staticmethod
+    def _models_source(architecture: dict) -> str:
+        """The `models.py` written so far, or "" (it is generated first)."""
+        try:
+            import config
+            path = (Path(config.OUTPUT_DIR) / architecture.get("root_folder", "")
+                    / "backend" / "models.py")
+            return path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return ""
+
+    def _platform_database(self, architecture: dict, path: str) -> str | None:
+        """
+        `database.py` for SQLAlchemy models, written here instead of asked for.
+        Only when the routes are split: see `tools/db_owner.py`.
+        """
+        if (path.replace("\\", "/") != schema_owner(architecture)
+                or Path(path).name.lower() not in OWNER_NAMES
+                or len(_planned_route_modules(architecture)) < 2):
+            return None
+        code = database_module(self._models_source(architecture))
+        if code:
+            logger.info(f"🗄️  {path} written by the platform from models.py")
+        return code
 
     # ── Phase 22: SQL schema generation ───────────────────────────────────────
 
@@ -713,38 +759,23 @@ Return ONLY the complete corrected Python code. No markdown, no explanation."""
         architecture:     dict,
     ) -> str:
         """
-        Return the first 30 lines of each already-written file, labelled by
-        their file path. This gives the LLM full import visibility without
-        exceeding the token budget.
-
-        Phase 19.2 improvement over old _gather_context():
-          - Shows ALL previously written files (not just last 3)
-          - Takes 30 lines per file (not a character limit that can cut mid-line)
-          - Includes the full architecture file list for structural awareness
+        Every already-written file by name, and what each one offers: its
+        functions with their parameters, its classes with their fields, its
+        routes with their addresses. See `tools.interface_outline`.
         """
         if not written_paths:
             return ""
-
-        summary = [f"Already written ({len(written_paths)} files):"]
+        files = []
         for path in written_paths:
-            summary.append(f"- {path}")
-
-        snippets = []
-        for path in written_paths[-CONTEXT_RECENT_FILES:]:
+            # Without the build's own folder: it is not a package, and a path
+            # that shows it gets imported as one.
+            shown = path[len(root) + 1:] if path.startswith(f"{root}/") else path
             try:
-                content = read_file(path)
-                lines   = content.splitlines()[:CONTEXT_HEADER_LINES]
-                header  = "\n".join(lines)
-                snippets.append(f"--- {path} (first {len(lines)} lines) ---\n{header}")
+                files.append((shown, read_file(path)))
             except Exception:
-                pass
-
-        context = "\n".join(summary)
-        if snippets:
-            context += "\n\nRecent file snippets:\n" + "\n\n".join(snippets)
-        if len(context) > CONTEXT_MAX_CHARS:
-            return context[:CONTEXT_MAX_CHARS] + "\n... [context truncated]"
-        return context
+                files.append((shown, ""))
+        return context_for(files, CONTEXT_MAX_CHARS,
+                           CONTEXT_HEADER_LINES, CONTEXT_RECENT_FILES)
 
     def _generate_file(
         self,
@@ -771,13 +802,7 @@ Return ONLY the complete corrected Python code. No markdown, no explanation."""
         # Only emitted when they exist, so every other build's prompt is
         # byte-identical.
         route_contract = ""
-        try:
-            from agents.architect import _is_route_module
-            route_modules = [f.get("path", "") for f in architecture.get("files", [])
-                             if str(f.get("path", "")).replace("\\", "/")
-                             .startswith("backend/") and _is_route_module(f)]
-        except Exception:
-            route_modules = []
+        route_modules = _planned_route_modules(architecture)
         if route_modules:
             route_contract = _schema_contract(architecture, file_path,
                                               route_modules) + (
@@ -790,6 +815,11 @@ Return ONLY the complete corrected Python code. No markdown, no explanation."""
                              for f in architecture.get("files", []))
                    else " There is no routes.py — do not import one.")
                 + "\n")
+            owner = schema_owner(architecture)
+            if len(route_modules) > 1 and Path(owner).name.lower() in OWNER_NAMES:
+                route_contract += connection_contract(
+                    owner, file_path, route_modules,
+                    bool(sqlalchemy_tables(self._models_source(architecture))))
 
         prompt = f"""
 Generate the complete Python code for this file.
