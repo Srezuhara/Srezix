@@ -634,6 +634,9 @@ BACKEND API CONTRACT (the backend is already written; read from its code):
 Send and read EXACTLY these field names. Where the app spec words a field
 differently (the spec says `done`, the backend says `completed`), the
 backend's name wins: it is what the server accepts and returns.
+After `->` is what the call resolves to. "a LIST" is the array itself. "an
+OBJECT {{items: a LIST, ...}}" is not an array: read `data.items`, never
+`data.map` or `data.reduce`.
 """
 
 

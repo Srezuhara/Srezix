@@ -220,9 +220,106 @@ def extract_contract(project_dir) -> list[dict]:
                     "body_closed": bool(body_fields is not None and body_closed),
                     "response": response_name, "response_fields": resp_fields or [],
                     "item_model": item_name, "item_fields": item_fields,
+                    "answer": "" if resp_fields else _answer(fn, response, path, classes),
                     "file": str(path.relative_to(root)).replace("\\", "/"),
                 })
     return routes
+
+
+# ── What a route answers when its response model does not say ────────────────
+#
+# Build `c188c3a3` (2026-12-30): `GET /api/expenses` answers
+# `{"expenses": [...], "total": n}` behind `response_model=Dict[str, Any]`. The
+# frontend was shown the bare address, took the answer for a list, and the page
+# was blank. `List[X]` was not shown either. Only what the source states
+# outright is reported; anything else stays "", as before.
+
+_LISTS = {"list", "List", "Sequence"}
+
+
+def _model_text(name: str, near: Path, classes: dict) -> str:
+    fields, _closed = _resolve_model(name, near, classes)
+    if not fields:
+        return ""
+    return f"{name} {{{', '.join(f'{n}: {t}' for n, t, _req in fields)}}}"
+
+
+def _annotated(node, near: Path, classes: dict) -> str:
+    """`List[X]` -> "a LIST of X {...}", `X` -> "X {...}", else ""."""
+    if isinstance(node, ast.Subscript):
+        outer = _name_of(node.value)
+        if outer == "Optional":
+            return _annotated(node.slice, near, classes)
+        if outer in _LISTS:
+            item = _model_text(_name_of(node.slice), near, classes)
+            return "a LIST" + (f" of {item}" if item else "")
+        return ""
+    name = _name_of(node) if node is not None else ""
+    if name in _LISTS:
+        return "a LIST"
+    return _model_text(name, near, classes) if name else ""
+
+
+def _value_text(node, local: dict, near: Path, classes: dict, depth: int = 0) -> str:
+    """What an expression in a handler evaluates to, or "" when it is not plain."""
+    if depth > 3:
+        return ""
+    if isinstance(node, ast.Name):
+        known = local.get(node.id)
+        return _value_text(known, local, near, classes, depth + 1) \
+            if isinstance(known, ast.expr) else (known or "")
+    if isinstance(node, (ast.ListComp, ast.List)):
+        first = node.elt if isinstance(node, ast.ListComp) else (node.elts or [None])[0]
+        item = _value_text(first, local, near, classes, depth + 1) if first is not None else ""
+        return "a LIST" + (f" of {item}" if item else "")
+    if isinstance(node, ast.Dict):
+        keys = [_str_const(k) if k is not None else None for k in node.keys]
+        if not keys or None in keys:
+            return ""                             # empty, spread or computed
+        parts = []
+        for key, value in zip(keys, node.values):
+            what = _value_text(value, local, near, classes, depth + 1)
+            parts.append(f"{key}: {what}" if what else key)
+        return f"an OBJECT {{{', '.join(parts)}}}"
+    if isinstance(node, ast.Call):
+        return _model_text(_name_of(node.func), near, classes)
+    return ""
+
+
+def _answer(fn, response, near: Path, classes: dict) -> str:
+    """What the route sends back, or "" when the source does not settle it."""
+    try:
+        for declared in (response, fn.returns):
+            text = _annotated(declared, near, classes)
+            if text:
+                return text
+        local, seen, returns, stack = {}, {}, [], list(fn.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.Lambda, ast.ClassDef)):
+                continue
+            if isinstance(node, ast.Return) and node.value is not None and not (
+                    isinstance(node.value, ast.Constant) and node.value.value is None):
+                returns.append(node.value)
+            targets = (node.targets if isinstance(node, ast.Assign) else
+                       [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign,
+                                                          ast.For, ast.AsyncFor)) else [])
+            for name in (n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)):
+                seen[name] = seen.get(name, 0) + 1
+                plain = isinstance(node, (ast.Assign, ast.AnnAssign)) \
+                    and any(isinstance(t, ast.Name) for t in targets)
+                local[name] = "" if not plain else (
+                    isinstance(node, ast.AnnAssign)
+                    and _annotated(node.annotation, near, classes)) or node.value or ""
+            stack.extend(ast.iter_child_nodes(node))
+        for name, times in seen.items():
+            if times > 1:                         # set twice: which one is sent?
+                local[name] = ""
+        found = {_value_text(r, local, near, classes) for r in returns}
+        return found.pop() if len(found) == 1 else ""
+    except Exception:
+        return ""
 
 
 def _item_model(node, near: Path, classes: dict):
@@ -257,6 +354,8 @@ def render_contract(routes: list[dict], limit: int = 40) -> str:
             line += f"   body {r['body']} {{{fields(r['body_fields'])}}}"
         if r["response"]:
             line += f"   -> {r['response']} {{{fields(r['response_fields'])}}}"
+        elif r.get("answer"):
+            line += f"   -> {r['answer']}"
         lines.append(line)
     return "\n".join(lines)
 
