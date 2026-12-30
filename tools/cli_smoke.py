@@ -68,6 +68,25 @@ _DANGEROUS = re.compile(
     r"--(force|yes|no-confirm|overwrite|delete|purge|recursive|hard)\b", re.I
 )
 
+
+def _may_run(help_text: str) -> bool:
+    """
+    May a tool that OFFERS a destructive option be run without it?
+
+    Such tools used to be skipped whole: `duplicate_finder_de738cc9`
+    (2026-12-30) has an optional `--delete`, so nothing of it ever ran and no
+    repair could make it verified. Without the option it is an ordinary tool.
+    Two conditions: it runs in a container, never on this machine, and it does
+    not REQUIRE the option, because required ones are passed.
+    """
+    try:
+        if sandbox_exec.backend() != "docker":
+            return False
+    except Exception:
+        return False
+    return not any(_DANGEROUS.search(flag) for flag, _ in _required_options(help_text))
+
+
 # Positional names that want a path. Anything else gets a plain word.
 _PATHISH = re.compile(
     r"(dir|directory|path|folder|src|source|dest|destination|target|input"
@@ -772,7 +791,14 @@ def smoke_test_cli(root: str, timeout: int = CLI_TIMEOUT) -> VerificationOutcome
     refused = [f"{e['path']} {a['sub']}".strip()
                for e in evidence["entries"]
                for a in e.get("invocations", []) if a.get("refused")]
+    tried = [a for e in evidence["entries"] for a in e.get("invocations", [])]
     if not any(_reached(e) for e in evidence["entries"]):
+        if tried and all(a.get("why") == "destructive flags present" for a in tried):
+            return VerificationOutcome.not_run(
+                "cli_smoke", shape="cli", evidence=evidence,
+                detail=detail + " -- only with --help: it can delete or "
+                       "overwrite files, so it was not run for real",
+            )
         return VerificationOutcome.not_run(
             "cli_smoke", shape="cli", evidence=evidence,
             detail=detail + " -- but no invocation got past the argument "
@@ -782,6 +808,8 @@ def smoke_test_cli(root: str, timeout: int = CLI_TIMEOUT) -> VerificationOutcome
     if refused:
         detail += ("; not reached, refused as a usage error: "
                    + ", ".join(refused))
+    if any(a.get("guarded") for a in tried):
+        detail += "; its options that delete or overwrite were not tried"
     return VerificationOutcome.verified(
         "cli_smoke", shape="cli", detail=detail, evidence=evidence
     )
@@ -901,8 +929,13 @@ def _probe_one(
 
         # No required arguments and no subcommands: it should just run.
         if _DANGEROUS.search(combined):
-            record["ok"] = True
-            record["note"] = "destructive flags present; ran --help only"
+            # Judged on a crash only: refusing to act without `--force` is a
+            # correct tool exiting non-zero.
+            before = len(findings)
+            _probe_invocation(argv, None, combined, run_dir, sandbox,
+                              entry, project_dir, findings, record)
+            record["ok"] = len(findings) == before
+            record["note"] = "destructive flags present; never passed"
             return record
 
         code3, out3, err3 = _run(argv, run_dir, sandbox)
@@ -965,7 +998,8 @@ def _probe_invocation(argv, sub, sub_help, run_dir, sandbox,
     label = sub or "(no subcommand)"
     prefix = [sub] if sub else []
 
-    if _DANGEROUS.search(sub_help):
+    guarded = bool(_DANGEROUS.search(sub_help))
+    if guarded and not _may_run(sub_help):
         attempts.append({"sub": label, "ran": False,
                          "why": "destructive flags present"})
         return
@@ -1049,6 +1083,12 @@ def _probe_invocation(argv, sub, sub_help, run_dir, sandbox,
                      "refused": _refused(code, out, err)})
     if retyped:
         attempts[-1]["retyped"] = retyped
+    if guarded:
+        attempts[-1]["guarded"] = True
+        # It asked "are you sure?" and nobody was there to answer.
+        if re.search(r"(?m)^EOFError\b", err) or re.search(r"(?m)^EOFError\b", dry_err):
+            attempts[-1]["asked"] = True
+            return
 
     # A traceback out of EITHER invocation is a defect.
     for stream in (err, dry_err):
@@ -1289,7 +1329,7 @@ def _probe_workflow(argv, helps, sandbox, run_dir, entry, project_dir,
     invs = record.get("invocations", [])
     producer = next((a for a in invs
                      if a.get("ran") and a.get("exit") == 0
-                     and not a.get("refused")
+                     and not a.get("refused") and not a.get("guarded")
                      and not _INVERSE.match(a.get("sub", ""))), None)
     if producer is None:
         return
