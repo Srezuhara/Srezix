@@ -2222,7 +2222,12 @@ Return ONLY the complete rewritten Python code. No markdown, no explanation."""
             insert_at = 0
             if lines and lines[0].startswith("#!"):
                 insert_at = 1
-            if insert_at < len(lines) and lines[insert_at].strip().startswith('"""'):
+            opening = lines[insert_at].strip() if insert_at < len(lines) else ""
+            if opening.startswith('"""') and opening.count('"""') > 1:
+                # A one-line docstring is already closed. Scanning on for its end
+                # found the next docstring and put this block inside a function.
+                insert_at += 1
+            elif opening.startswith('"""'):
                 insert_at += 1
                 while insert_at < len(lines) and '"""' not in lines[insert_at]:
                     insert_at += 1
