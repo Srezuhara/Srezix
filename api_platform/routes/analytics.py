@@ -169,7 +169,9 @@ def _stats_for(rows: list[dict]) -> dict:
     # counting them as failures would understate the platform's success rate.
     done            = by_status.get("done", 0)
     done_w_context  = by_status.get("done_with_context", 0)
-    failed          = by_status.get("failed", 0)
+    # A build that does not run finished too. Left out, two of them in ten still
+    # read as 100%.
+    failed          = by_status.get("failed", 0) + by_status.get("unusable", 0)
     succeeded       = done + done_w_context
     completed       = succeeded + failed
     success_rate    = round((succeeded / completed * 100), 1) if completed else 0.0
