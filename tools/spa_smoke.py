@@ -96,8 +96,19 @@ def emit():
     _emit()
 
 # ── 2. build ────────────────────────────────────────────────────────────────
+command = ["node", os.path.join(modules, "vite", "bin", "vite.js"), "build"]
+if LINKED:
+    # Vite 6 loads its config through a temporary file in node_modules, which
+    # here is a link into the read-only image: every app would "not build".
+    # `runner` loads it without writing. Vite 5 has no such option.
+    try:
+        with open(os.path.join(modules, "vite", "package.json"), encoding="utf-8") as f:
+            if int(json.load(f)["version"].split(".")[0]) >= 6:
+                command += ["--configLoader", "runner"]
+    except (OSError, ValueError, KeyError):
+        pass
 build = subprocess.run(
-    ["node", os.path.join(modules, "vite", "bin", "vite.js"), "build"],
+    command,
     cwd=FRONTEND, capture_output=True, text=True, timeout=420)
 if build.returncode != 0:
     out = (build.stderr or "") + (build.stdout or "")

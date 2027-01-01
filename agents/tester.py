@@ -170,10 +170,10 @@ for _name in os.listdir(_project_root):
 '''
 
 #: What runs a generated frontend's tests. Pinned to releases that work with the
-#: scaffold's vite 5 and with Node 18+, which SETUP.md asks for: unpinned, npm
-#: picked a vitest that cannot start on vite 5, and no frontend test ever ran.
+#: scaffold's vite 6 and with Node 18+, which SETUP.md asks for: unpinned, npm
+#: picked a vitest that could not start on it, and no frontend test ever ran.
 VITEST_PACKAGES = (
-    "vitest@^3.2.4", "jsdom@^26.1.0",
+    "vitest@^3.2.7", "jsdom@^26.1.0",
     # A peer of the next one, which `--legacy-peer-deps` does not install.
     "@testing-library/dom@^10.4.0", "@testing-library/react@^16.3.0", "@testing-library/jest-dom@^6.6.3",
     "@testing-library/user-event@^14.6.1",
