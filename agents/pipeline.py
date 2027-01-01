@@ -1566,6 +1566,13 @@ class Pipeline:
         if not root:
             return []
 
+        # A repair pass may have rewritten the file that held these fixes, so
+        # they are checked again before every probe. Not on a refine: that is
+        # the user's project, and only what they asked for may change.
+        if not getattr(result, "is_refine", False):
+            from tools.start_tables import add_missing_table_call
+            add_missing_table_call(root)
+
         try:
             from tools.runtime_smoke import fatal_reason, smoke_test_app
             smoke = smoke_test_app(root)
