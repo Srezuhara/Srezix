@@ -1571,13 +1571,16 @@ class Pipeline:
         # the user's project, and only what they asked for may change.
         if not getattr(result, "is_refine", False):
             from tools.dict_rows import fix_dict_row_index
+            from tools.model_tables import add_missing_tables
             from tools.required_columns import fill_required_columns
             from tools.start_tables import add_missing_table_call
+            add_missing_tables(root)
             add_missing_table_call(root)
             fix_dict_row_index(root)
             fill_required_columns(root)
 
         try:
+            from tools.model_tables import table_note
             from tools.required_columns import required_note
             from tools.runtime_smoke import fatal_reason, smoke_test_app
             smoke = smoke_test_app(root)
@@ -1793,11 +1796,14 @@ class Pipeline:
             existing = self._smoke_runtime_errors.get(path, "")
             if startup and STARTUP_CRASH in existing:
                 continue                 # one repair at a time, startup first
+            # The table note once per file: it says the same for every route.
+            note = required_note(root, probe.error) or (
+                "" if existing else table_note(root, path))
             entry = (
                 f"{probe.method} {probe.path}"
                 f"{' (all fields)' if probe.full else ''} → "
                 f"{probe.status or 'no response'}: "
-                f"{self._add_before_frames(self._trim_keeping_frames(probe.error), required_note(root, probe.error))}"
+                f"{self._add_before_frames(self._trim_keeping_frames(probe.error), note)}"
             )
             self._smoke_runtime_errors[path] = (
                 f"{existing}\n{entry}" if existing else entry
