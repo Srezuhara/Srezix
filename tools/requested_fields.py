@@ -13,8 +13,12 @@ than none:
 
   * It reads only EXPLICIT field lists: `Task entity: id, title, done` or
     `bookmarks (id, url, title, tags, created_at)`: three or more lowercase
-    identifiers. Prose ("with a title, URL and tag") is not parsed. In the
-    corpus of 27 distinct prompts, 2 carry such a list (rows 1 and 2).
+    identifiers. In the corpus of 27 distinct prompts, 2 carry such a list
+    (rows 1 and 2).
+  * A sentence ("add an expense with a description, an amount and a category")
+    is read by `prose_fields`, and only one thing is ever said of those: the
+    word appears nowhere in the app. `expense_tracker_6c4eeb20` (2026-12-29)
+    and live build `4c844317` were asked for a category and had none.
   * It judges only a FastAPI app whose routes `extract_contract` can read.
   * `extract_contract` resolves models only partly (a plain class, a model
     from an unreadable import). Silence from it is never read as absence:
@@ -70,6 +74,84 @@ def requested_fields(prompt: str) -> list[tuple[str, list[str]]]:
     return out
 
 
+_ART = r"(?:an?|the|its|their)\s+"
+_NOUN = r"[A-Za-z][A-Za-z_-]*(?:\s[A-Za-z][A-Za-z_-]*)?"
+#: "add an expense with a description, an amount and a category". The verb is
+#: what tells a record's fields from "an app with a FastAPI backend, a SQLite
+#: database and a React frontend"; the article is what tells them from "with
+#: drag-and-drop boards, due dates and local storage".
+_PROSE = re.compile(
+    r"\b(?:add|create|record|save|enter|log|store|update)s?\b[^.:;()]{0,60}?\bwith\s+"
+    rf"({_ART}{_NOUN}(?:\s*,\s*(?:and\s+)?(?:{_ART})?{_NOUN})*\s*,?\s+and\s+"
+    rf"(?:{_ART})?{_NOUN})(?=\s*(?:[.,;]|$))", re.I)
+_APP_PARTS = re.compile(
+    r"\b(?:backend|frontend|database|api|server|ui|interface|app|page|dashboard|"
+    r"storage|support|form|button|tests?|endpoints?|react|fastapi|sqlite)\b", re.I)
+_PROSE_RENAMES = {
+    "description": ("note", "title", "name", "detail"),
+    "amount": ("price", "cost", "sum"),
+    "title": ("name",), "name": ("title",),
+    "url": ("link", "href", "uri"),
+    "tag": ("label",), "category": ("categories",),
+}
+_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+_PART = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+")
+
+
+def prose_fields(prompt: str) -> list[str]:
+    """Fields named in a sentence: `add X with a A, a B and a C`."""
+    out: list[str] = []
+    for m in _PROSE.finditer(prompt or ""):
+        names = [re.sub(rf"^{_ART}", "", part.strip(), flags=re.I).lower()
+                 for part in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", m.group(1))
+                 if part.strip()]
+        if any(_APP_PARTS.search(n) for n in names):
+            continue
+        out.extend(n for n in names if n not in out)
+    return out
+
+
+def _app_text(project_dir: Path) -> str:
+    """The app's own Python, script and page text, tests left out."""
+    skip = {"node_modules", "__pycache__", "dist", "build", "venv", ".venv", "tests", "test"}
+    parts = []
+    for p in sorted(project_dir.rglob("*")):
+        rel = p.relative_to(project_dir)
+        if (p.suffix.lower() not in (".py", ".js", ".jsx", ".ts", ".tsx", ".html")
+                or skip & {x.lower() for x in rel.parts[:-1]}
+                or p.name.startswith("test_") or p.is_symlink() or not p.is_file()):
+            continue
+        parts.append(p.read_text(encoding="utf-8", errors="ignore"))
+    return "\n".join(parts)
+
+
+def _prose_gaps(project_dir: Path, names: list[str]) -> list[str]:
+    """
+    Only what appears NOWHERE, not even as part of a name (`category_id`,
+    `newCategory`). Which name a build chose, or how it wired it, is not judged:
+    a sentence is a looser request than a field list. A short word has to be a
+    whole part of a name, or "tag" would be found in "percentage".
+    """
+    text = _app_text(project_dir)
+    if not text.strip():
+        return []
+    low = text.lower()
+    parts: set[str] = set()
+    for ident in set(_WORD.findall(text)):
+        if not ident.startswith("__"):
+            parts.update(x.lower().rstrip("s") for x in _PART.findall(ident))
+
+    def present(word: str) -> bool:
+        joined = re.sub(r"[\s-]+", "", word)
+        if len(joined) >= 6 and any(
+                f in low for f in (word, joined, re.sub(r"[\s-]+", "_", word))):
+            return True
+        return all(w.rstrip("s") in parts for w in re.split(r"[\s_-]+", word))
+
+    return [f"{name}: not in the build at all" for name in names
+            if not any(present(w) for w in (name, *_PROSE_RENAMES.get(name, ())))]
+
+
 def _server_made(name: str) -> bool:
     return (name == "id" or name.endswith("_at") or name.startswith("created")
             or name.startswith("updated") or name in ("timestamp", "date_created"))
@@ -119,7 +201,9 @@ def find_field_gaps(project_dir, prompt: str) -> dict:
     """
     try:
         wanted = requested_fields(prompt)
-        if not wanted:
+        listed = {f for _, fields in wanted for f in fields}
+        spoken = [f for f in prose_fields(prompt) if f not in listed]
+        if not wanted and not spoken:
             return {"judged": False, "findings": []}
         routes = extract_contract(project_dir)
         if not routes:
@@ -155,6 +239,8 @@ def find_field_gaps(project_dir, prompt: str) -> dict:
                     notes.append("no create or update request accepts it, so it can never be set")
                 if notes:
                     findings.append(f"{entity}.{f}: " + "; ".join(notes))
+        if spoken:
+            findings.extend(_prose_gaps(Path(project_dir), spoken))
         return {"judged": True, "findings": findings}
     except Exception:
         return {"judged": False, "findings": []}
