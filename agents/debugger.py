@@ -469,9 +469,24 @@ _RUNTIME_ROUTE_RE = re.compile(
     r"^(GET|POST|PUT|PATCH|DELETE)\s+(/\S*)", re.MULTILINE)
 
 
+#: How the pipeline words a crash in the app's own startup code. It stands in
+#: for a route in the probe results, because no route is what it breaks.
+STARTUP_CRASH = "THE APP DOES NOT START"
+_STARTUP_KEY = ("START", "app")
+
+
+def _runtime_symptom(runtime_error: str) -> str:
+    """What is broken, for the first line of a repair prompt."""
+    if STARTUP_CRASH in (runtime_error or ""):
+        return ("The application imports correctly, but this code\nraises while "
+                "the server is STARTING, so it exits before any request.")
+    return ("The application imports and starts\ncorrectly, but this code fails at "
+            "REQUEST time with a server error.")
+
+
 def _runtime_targets(runtime_error: str) -> list:
     """The `(method, path)` routes a runtime error names, in order, unique."""
-    out: list = []
+    out: list = [_STARTUP_KEY] if STARTUP_CRASH in (runtime_error or "") else []
     for method, path in _RUNTIME_ROUTE_RE.findall(runtime_error or ""):
         key = (method, path.rstrip(",;:"))
         if key not in out:
@@ -493,6 +508,13 @@ def _runtime_verdict(targets: list, before: dict | None,
     """
     if not targets or not before or not after:
         return "unavailable", 0
+    # `_probe_all_routes` lists the startup key only when startup crashed.
+    if _STARTUP_KEY in after and _STARTUP_KEY not in before:
+        return "regressed", 0
+    if _STARTUP_KEY in before and _STARTUP_KEY not in after:
+        # The routes were probed without startup before and with it now, so
+        # they are not comparable: only the crash is judged.
+        return ("proven", 1) if _STARTUP_KEY in targets else ("unavailable", 0)
     shared = set(before) & set(after)
     if any(before[k] and not after[k] for k in shared):
         return "regressed", 0
@@ -2781,7 +2803,7 @@ Return ONLY the complete rewritten Python code. No markdown, no explanation."""
             return None
         if not (smoke.ran and smoke.app_loaded) or smoke.timed_out:
             return None
-        out: dict = {}
+        out: dict = {_STARTUP_KEY: False} if smoke.startup_failed else {}
         for p in smoke.probes:
             key = (p.method, p.path)
             out[key] = out.get(key, True) and p.ok
@@ -4023,8 +4045,7 @@ Return ONLY the complete fixed Python code."""
             return None
 
         digest = file_digest(current_code, exclude=block)
-        prompt = f"""Fix ONE block of a Python file. The application imports and
-starts correctly, but this code fails at REQUEST time with a server error.
+        prompt = f"""Fix ONE block of a Python file. {_runtime_symptom(error_text)}
 
 FILE: {file_path}
 THE FAILING BLOCK (lines {block.start_line}-{block.end_line}):
@@ -4093,8 +4114,7 @@ Return ONLY the replacement code for that block."""
         yielded the generator, so every database route raised
         `'generator' object has no attribute 'execute'` on every request.
         """
-        prompt = f"""Fix this Python file. The application imports and starts
-correctly, but this endpoint fails at REQUEST time with a server error.
+        prompt = f"""Fix this Python file. {_runtime_symptom(error_text)}
 
 FILE: {file_path}
 CURRENT CODE:

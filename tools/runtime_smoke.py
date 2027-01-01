@@ -170,6 +170,10 @@ class SmokeResult:
     #: working web app was `unusable` — "could not be started at all" — when
     #: the engine failed (measured 2026-09-19 by making `sandbox.run` raise).
     harness_error: str = ""
+    #: The app imports, but its own startup code raised, so a real server exits
+    #: before it answers anything. The routes are still probed without it, and
+    #: `library_api_39c2782e` read "13/16 routes responded" that way.
+    startup_failed: bool = False
 
     @property
     def failures(self) -> list[RouteProbe]:
@@ -211,9 +215,46 @@ class SmokeResult:
             return f"smoke test did not run ({self.error or 'no entry point'})"
         if not self.app_loaded:
             return f"app failed to load: {self.error}"
+        if self.startup_failed:
+            return f"app fails while starting: {self.error}"
         if not self.probes:
             return "app loaded but declares no routes"
         return f"{self.passed}/{self.total} routes responded without a server error"
+
+
+_STARTUP_ERROR = "lifespan/startup failed: "
+#: An outside service the sandbox cannot reach says nothing about the app.
+_OUTSIDE = re.compile(
+    r"connection refused|connect call failed|name or service not known|"
+    r"temporary failure in name resolution|getaddrinfo failed|could not translate host|"
+    r"network is unreachable|ServerSelectionTimeout", re.IGNORECASE)
+_ENV_READ = re.compile(
+    r"""(?:getenv|environ\.get|environ\.setdefault|environ)\s*[(\[]\s*["'](\w+)["']""")
+
+
+def _startup_failed(project_dir: Path, error: str) -> bool:
+    """
+    Did the app's own startup code break?
+
+    Not when it only asked for something this sandbox does not have: a setting
+    it reads from the environment (two saved builds stop on "DATABASE_URL not
+    set", as they should), or a service on the network.
+    """
+    if not (error or "").startswith(_STARTUP_ERROR):
+        return False
+    text = re.sub(r"\s*\(at [^)]+\)\s*$", "", error)
+    if _OUTSIDE.search(text) or re.search(r"validation errors? for \w*(Settings|Config)", text):
+        return False
+    for path in project_dir.rglob("*.py"):
+        if {"venv", ".venv", "node_modules", "__pycache__"} & set(path.parts):
+            continue
+        try:
+            source = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if any(re.search(rf"\b{re.escape(n)}\b", text) for n in _ENV_READ.findall(source)):
+            return False
+    return True
 
 
 def fatal_reason(smoke: SmokeResult, web_expected: bool) -> str | None:
@@ -240,6 +281,8 @@ def fatal_reason(smoke: SmokeResult, web_expected: bool) -> str | None:
     if smoke.timed_out:
         return "the application did not respond within the probe budget"
     if not smoke.app_loaded:
+        return "the application does not start"
+    if smoke.startup_failed:
         return "the application does not start"
     if not smoke.probes:
         return "the application declares no routes"
@@ -1032,6 +1075,8 @@ def smoke_test_app(root: str, timeout: int = SMOKE_TIMEOUT,
                     payload = json.loads(raw.split(marker, 1)[1])
                     result.app_loaded = payload.get("app_loaded", False)
                     result.error      = payload.get("error", "")
+                    result.startup_failed = result.app_loaded and _startup_failed(
+                        project_dir, result.error)
                     for p in payload.get("probes", []):
                         result.probes.append(RouteProbe(
                             path=p.get("path", ""), method=p.get("method", ""),

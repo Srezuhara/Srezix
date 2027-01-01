@@ -395,7 +395,9 @@ def add_runtime_evidence(brief: FailureBrief, smoke, project_root=None) -> Failu
         return brief
     try:
         errors = []
-        if getattr(smoke, "error", "") and not getattr(smoke, "app_loaded", True):
+        if getattr(smoke, "error", "") and (
+                not getattr(smoke, "app_loaded", True)
+                or getattr(smoke, "startup_failed", False)):
             errors.append(f"the app does not start: {smoke.error}")
         seen = set()
         for p in (getattr(smoke, "failures", None) or []):

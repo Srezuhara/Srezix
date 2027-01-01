@@ -46,7 +46,7 @@ from agents.architect import Architect, FORBIDDEN_FILES
 from agents.backend_developer import BackendDeveloper
 from agents.frontend_generator import FrontendGenerator
 from agents.frontend_debugger import FrontendDebugger, TsDebugResult
-from agents.debugger import Debugger, FileDebugResult
+from agents.debugger import STARTUP_CRASH, Debugger, FileDebugResult
 from agents.reviewer import Reviewer, ReviewResult
 from agents.tester import Tester, TestResult
 from agents.documenter import Documenter, DocResult
@@ -1714,7 +1714,9 @@ class Pipeline:
             ).mark_fatal(fatal_reason(smoke, web_expected=True))
             return [finding]
 
-        if not smoke.probes:
+        startup = self._startup_crash(root, smoke)
+
+        if not smoke.probes and not startup:
             # An app that boots and declares NO routes used to return `[]` here
             # — no issue, no advisory, not even the summary line below — and was
             # therefore indistinguishable from a clean run. This is the literal
@@ -1750,12 +1752,17 @@ class Pipeline:
             logger.info(f"     {mark} {probe.method:6} {probe.path} → {probe.status}")
 
         failures = smoke.failures
+        if startup:
+            # What startup would have made is missing, so these are its fault.
+            # Sent to a handler, the repair rewrites code that is right.
+            failures = [p for p in failures if not re.search(
+                r"no such table|'State' object has no attribute", p.error or "")]
         evidence = {
             "entry": smoke.entry,
             "routes_ok": smoke.passed,
             "routes_total": smoke.total,
         }
-        if not failures:
+        if not failures and not startup:
             # Positive evidence, and the first time it has been recorded
             # anywhere but the log: this app was booted and every route it
             # declares answered without a server error.
@@ -1780,6 +1787,8 @@ class Pipeline:
                 logger.info(f"  \U0001f9ed {note}")
             path = blame if blame.startswith(f"{root}/") else f"{root}/{blame}"
             existing = self._smoke_runtime_errors.get(path, "")
+            if startup and STARTUP_CRASH in existing:
+                continue                 # one repair at a time, startup first
             entry = (
                 f"{probe.method} {probe.path}"
                 f"{' (all fields)' if probe.full else ''} → "
@@ -1798,7 +1807,7 @@ class Pipeline:
         # and both remediation passes repaired nothing. Measured before wiring:
         # of the 4 corpus builds whose every route fails, it fires on that one
         # only; the other three already blame a handler.
-        app_wide = self._app_wide_failure(smoke)
+        app_wide = "" if startup else self._app_wide_failure(smoke)
         if app_wide and smoke.entry:
             path = (f"{root}/{smoke.entry}"
                     if not smoke.entry.startswith(root) else smoke.entry)
@@ -1823,13 +1832,15 @@ class Pipeline:
             f"{p.method} {p.path}{' (all fields)' if p.full else ''} → "
             f"{p.status or 'no response'}" for p in failures[:5]
         )
-        finding = (
-            f"{len(failures)} of {smoke.total} endpoint(s) return a server error when "
-            f"called: {detail}. These fail at request time, which the import check "
-            f"cannot see."
-        )
+        findings = [startup] if startup else []
+        if failures:
+            findings.append(
+                f"{len(failures)} of {smoke.total} endpoint(s) return a server error when "
+                f"called: {detail}. These fail at request time, which the import check "
+                f"cannot see."
+            )
         outcome = VerificationOutcome.failed(
-            "runtime_smoke", [finding], shape="web_api",
+            "runtime_smoke", findings, shape="web_api",
             detail=smoke.summary(), evidence=evidence,
         )
         # Some routes answering is a build with broken endpoints; none answering
@@ -1838,7 +1849,66 @@ class Pipeline:
         if reason:
             outcome.mark_fatal(reason)
         self._smoke_outcome = outcome
-        return [finding]
+        return findings
+
+    def _startup_crash(self, root: str, smoke) -> str:
+        """The finding for an app whose own startup raises, with a repair aimed.
+
+        "" when it starts. The last frame is where the error surfaced. When
+        that function was simply handed the wrong thing, the line to change is
+        the call, one frame out.
+        """
+        if not getattr(smoke, "startup_failed", False):
+            return ""
+        from tools.runtime_smoke import _parse_frames
+
+        logger.warning(f"  🚨 App fails while starting: {smoke.error[:200]}")
+        frames = _parse_frames(smoke.error)
+        called = ""
+        if len(frames) > 1 and re.search(
+                r"\b(AttributeError|TypeError|ArgumentError):", smoke.error):
+            called = self._function_source(root, frames[-1])
+            if called:
+                frames.pop()
+        blame = frames[-1]["file"] if frames else smoke.entry
+        path = blame if blame.startswith(f"{root}/") else f"{root}/{blame}"
+        # The frames kept are the ones up to the line to change, so a repair
+        # of one block picks the right block.
+        said = smoke.error.removeprefix("lifespan/startup failed: ")
+        error = re.sub(r"\s*\(at [^)]+\)\s*$", "", said)
+        where = " -> ".join(f"{f['file']}:{f['line']} in {f['function']}" for f in frames)
+        self._smoke_runtime_errors[path] = (
+            (f"The startup code gives this function the wrong value:\n{called}\n"
+             f"Pass what it needs.\n" if called else "")
+            # One line: `_defer_to_definitions` drops whole lines.
+            + f"{STARTUP_CRASH}, its startup code raises: "
+              f"{' '.join(error.split())[:self._RUNTIME_ERROR_CHARS]}"
+            + (f" (at {where})" if where else
+               " (no project file is named, so the framework raised it while "
+               "running the app as this file assembles it: middleware, exception "
+               "handlers, lifespan, mounts)")
+        )
+        return (f"the application does not start: its startup code raises "
+                f"{said[:240]}. A server "
+                f"running it exits before answering any request.")
+
+    @staticmethod
+    def _function_source(root: str, frame: dict) -> str:
+        """The function a frame names, if it takes arguments; 700 characters."""
+        import ast
+        import config
+        try:
+            source = (Path(config.OUTPUT_DIR) / root / frame["file"]).read_text(encoding="utf-8")
+            for n in ast.walk(ast.parse(source)):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                        and n.name == frame["function"] \
+                        and n.lineno <= frame["line"] <= n.end_lineno \
+                        and (n.args.posonlyargs or n.args.args or n.args.kwonlyargs):
+                    return (f"# {frame['file']}\n"
+                            f"{ast.get_source_segment(source, n)}")[:700]
+        except Exception:
+            pass
+        return ""
 
     @staticmethod
     def _app_wide_failure(smoke) -> str:
