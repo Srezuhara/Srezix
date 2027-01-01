@@ -1570,8 +1570,10 @@ class Pipeline:
         # they are checked again before every probe. Not on a refine: that is
         # the user's project, and only what they asked for may change.
         if not getattr(result, "is_refine", False):
+            from tools.dict_rows import fix_dict_row_index
             from tools.start_tables import add_missing_table_call
             add_missing_table_call(root)
+            fix_dict_row_index(root)
 
         try:
             from tools.runtime_smoke import fatal_reason, smoke_test_app

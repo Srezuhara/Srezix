@@ -208,8 +208,10 @@ class BackendDeveloper(BaseAgent):
         self._verify_and_repair(intent, architecture, root, written)
 
         # Zero tokens, and after the repair above so it cannot be undone by it.
+        from tools.dict_rows import fix_dict_row_index
         from tools.start_tables import add_missing_table_call
         add_missing_table_call(root)
+        fix_dict_row_index(root)
 
         # ── Phase 19.1: validate and fix requirements.txt ─────────────────────
         self._validate_requirements(root, written)
