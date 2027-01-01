@@ -71,6 +71,11 @@ _WEAK = {
     "patch", "remove", "edit", "view", "show", "display", "store", "save",
 }
 
+#: "Include tests" asks for test files, which `_artifact_vocabulary` does not
+#: read: they are looked for on disk instead.
+_TEST_WORDS = {"test", "tests", "testing", "unit", "integration", "automated",
+               "pytest", "suite"}
+
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 
 # HTML elements that answer "what did you build", as opposed to how it is laid
@@ -445,6 +450,9 @@ def check_feature_coverage(root: str, intent: dict) -> VerificationOutcome:
 
     missing: list[str] = []
     covered = 0
+    has_tests = any(not set(p.parts) & {"node_modules", "venv", ".venv"}
+                    for g in ("test_*.py", "*_test.py", "*.test.js*", "*.test.ts*")
+                    for p in project_dir.rglob(g))
 
     for feature in features:
         words = _content_words(str(feature))
@@ -454,7 +462,7 @@ def check_feature_coverage(root: str, intent: dict) -> VerificationOutcome:
         # would prove nothing either way.
         if not strong:
             continue
-        if strong & vocab:
+        if strong & vocab or (strong <= _TEST_WORDS and has_tests):
             covered += 1
         else:
             missing.append(str(feature))
