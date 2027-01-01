@@ -97,4 +97,4 @@ Bug reports and ideas are welcome in
 
 ## License
 
-MIT
+[MIT](LICENSE)
