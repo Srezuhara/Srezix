@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Python 3.11 (what the live server runs)
-- Node.js 18+
+- Node.js 20.19+ (24 LTS recommended)
 - Git
 - Groq API key (free at https://console.groq.com)
 - **Docker** (Docker Desktop on Windows/macOS, or Docker Engine on Linux),

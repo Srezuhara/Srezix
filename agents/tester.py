@@ -25,7 +25,7 @@ Known-ignorable import errors (do not cause skipping):
 All Phase 16.3 (Vitest) and Phase 15 features retained unchanged.
 """
 import logging
-from tools.build_files import write_text_nofollow
+from tools.build_files import read_text_confined, write_text_nofollow
 import os
 import sys
 import re
@@ -169,15 +169,39 @@ for _name in os.listdir(_project_root):
         pass
 '''
 
-#: What runs a generated frontend's tests. Pinned to releases that work with the
-#: scaffold's vite 6 and with Node 18+, which SETUP.md asks for: unpinned, npm
-#: picked a vitest that could not start on it, and no frontend test ever ran.
-VITEST_PACKAGES = (
-    "vitest@^3.2.7", "jsdom@^26.1.0",
+_TESTING_LIBRARY = (
     # A peer of the next one, which `--legacy-peer-deps` does not install.
     "@testing-library/dom@^10.4.0", "@testing-library/react@^16.3.0", "@testing-library/jest-dom@^6.6.3",
     "@testing-library/user-event@^14.6.1",
 )
+#: What runs a generated frontend's tests. Pinned to releases that work with the
+#: scaffold's vite 6 and with Node 20.19+, which SETUP.md asks for: unpinned, npm
+#: picked a vitest that could not start on it, and no frontend test ever ran.
+VITEST_PACKAGES = ("vitest@^4.1.12", "jsdom@^28.1.0", *_TESTING_LIBRARY)
+#: For a project made before the scaffold's vite 6. vitest 4 does not support
+#: vite 5: npm installs a second vite beside it.
+VITEST_PACKAGES_VITE5 = ("vitest@^3.2.7", "jsdom@^26.1.0", *_TESTING_LIBRARY)
+
+
+def vitest_packages(package_json: str) -> tuple:
+    """The test packages that fit this project's vite; the older set if unknown."""
+    try:
+        pkg = json.loads(package_json)
+        spec = ((pkg.get("devDependencies") or {}).get("vite")
+                or (pkg.get("dependencies") or {}).get("vite"))
+        major = re.match(r"[\^~]?(\d+)(?:\.|$)", spec)
+        if major and int(major.group(1)) >= 6:
+            return VITEST_PACKAGES
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return VITEST_PACKAGES_VITE5
+
+#: Shipped beside vitest 4. npm 10.9, which every Node 22 comes with, crashes on
+#: its peer dependencies ("Cannot read properties of null (reading 'edgesOut')",
+#: npm/cli #10400), so the user's plain `npm install` failed. A complete lock
+#: file avoids it too, until someone deletes it, as SETUP.md suggests.
+NPMRC = ("# npm 10 (Node 22) cannot install vitest 4 without this.\n"
+         "legacy-peer-deps=true\n")
 
 # `jsx: 'automatic'` as the app's own build has it: a component file has no
 # `import React`, and without this every render fails with "React is not defined".
@@ -544,7 +568,11 @@ class Tester(BaseAgent):
         # Not `@vitest/coverage-v8`: nothing used it, and it was recorded in the
         # project's package.json at a version that conflicts with vitest, so a
         # plain `npm install` of the downloaded app failed.
-        packages = " ".join(VITEST_PACKAGES)
+        try:
+            manifest = (frontend_dir / "package.json").read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            manifest = ""
+        packages = " ".join(vitest_packages(manifest))
         if sandbox.backend() == "docker":
             for flag in ("--legacy-peer-deps", "--force"):
                 try:
@@ -587,7 +615,13 @@ class Tester(BaseAgent):
                 scripts["test"] = "vitest run"
             if "test:watch" not in scripts:
                 scripts["test:watch"] = "vitest"
-            write_text_nofollow(pkg_json_path, json.dumps(pkg, indent=2, ensure_ascii=False))
+            text = json.dumps(pkg, indent=2, ensure_ascii=False)
+            write_text_nofollow(pkg_json_path, text)
+            if vitest_packages(text) is VITEST_PACKAGES:
+                npmrc = frontend_dir / ".npmrc"
+                have = read_text_confined(frontend_dir, npmrc) or ""
+                if not re.search(r"(?m)^\s*legacy-peer-deps\s*=\s*true\s*$", have):
+                    write_text_nofollow(npmrc, have + ("\n" if have else "") + NPMRC)
         except Exception as e:
             logger.warning(f"⚠️  Could not update package.json: {e}")
 

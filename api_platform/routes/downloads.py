@@ -397,7 +397,7 @@ def _generate_fallback_setup(output_dir: Path, project: dict) -> str:
 
 ## 3. Frontend Setup
 
-> **Prerequisites:** Node.js 18 or higher — https://nodejs.org
+> **Prerequisites:** Node.js 20.19 or higher (24 LTS recommended) — https://nodejs.org
 
 ```bash
 cd frontend
@@ -447,7 +447,7 @@ pytest tests/ -v
 |------|---------|
 | Python | 3.10+ |
 | pip | 23+ |
-{"| Node.js | 18+ |" if has_frontend else ""}
+{"| Node.js | 20.19+ (24 LTS recommended) |" if has_frontend else ""}
 
 ---
 
