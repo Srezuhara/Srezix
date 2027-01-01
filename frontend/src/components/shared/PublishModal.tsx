@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { X, Globe, EyeOff, AlertTriangle } from 'lucide-react';
 import { dialogIn, backdropIn } from '../../lib/motion';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
+import { ConfirmDialog } from './ConfirmDialog';
 import { api, ApiError } from '../../api/client';
 import type { Publication, SecretFinding } from '../../api/client';
 import './RebuildModal.css';
@@ -48,7 +49,10 @@ export function PublishModal({
   const [error, setError] = useState<string | null>(null);
   const [findings, setFindings] = useState<SecretFinding[]>([]);
 
-  const dialogRef = useFocusTrap<HTMLDivElement>(isOpen, () => handleClose());
+  const [confirming, setConfirming] = useState(false);
+
+  // Off while the confirmation is open: one Escape must not close both.
+  const dialogRef = useFocusTrap<HTMLDivElement>(isOpen && !confirming, () => handleClose());
 
   // Seed the form each time the dialog opens: a republish starts from what
   // was published before.
@@ -70,6 +74,7 @@ export function PublishModal({
     setAck(false);
     setError(null);
     setFindings([]);
+    setConfirming(false);
     onClose();
   };
 
@@ -104,19 +109,12 @@ export function PublishModal({
   };
 
   const unpublish = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      onChanged(await api.unpublishBuild(buildId));
-      handleClose();
-    } catch {
-      setError('The project could not be unpublished. Try again in a moment.');
-    } finally {
-      setBusy(false);
-    }
+    onChanged(await api.unpublishBuild(buildId));
+    handleClose();
   };
 
   return (
+    <>
     <AnimatePresence>
       {isOpen && (
       <motion.div
@@ -214,7 +212,7 @@ export function PublishModal({
 
         <footer className="rebuild__foot">
           {publication?.published && (
-            <button className="btn btn-ghost publish__unpublish" onClick={unpublish} disabled={busy}>
+            <button className="btn btn-ghost publish__unpublish" onClick={() => setConfirming(true)} disabled={busy}>
               <EyeOff size={14} /> Unpublish
             </button>
           )}
@@ -229,5 +227,20 @@ export function PublishModal({
       </motion.div>
       )}
     </AnimatePresence>
+    <ConfirmDialog
+      isOpen={isOpen && confirming}
+      title="Unpublish this project?"
+      confirmLabel="Unpublish"
+      busyLabel="Unpublishing…"
+      cancelLabel="Keep it published"
+      failure="The project could not be unpublished. Try again in a moment."
+      onConfirm={unpublish}
+      onCancel={() => setConfirming(false)}
+    >
+      It leaves the public gallery straight away. The project stays in your
+      account, and you can publish it again later. Copies other people already
+      made are not affected.
+    </ConfirmDialog>
+    </>
   );
 }

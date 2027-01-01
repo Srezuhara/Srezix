@@ -7,6 +7,7 @@ import { api } from '../api/client';
 import type {
   AdminBuild, AdminUser, IntegrityReport, HealthStatus, GalleryReport,
 } from '../api/client';
+import { ConfirmDialog } from '../components/shared/ConfirmDialog';
 import { useAuth } from '../auth/useAuth';
 import { appItem, appStagger, CHIP_ID, layoutSpring } from '../lib/motion';
 import './Admin.css';
@@ -267,6 +268,8 @@ function GalleryTab() {
     useAsync<{ reports: GalleryReport[] }>(() => api.adminGalleryReports(), 'gallery');
   const [busy, setBusy] = useState<string | null>(null);
 
+  const [confirming, setConfirming] = useState<GalleryReport | null>(null);
+
   const unpublish = async (lineageId: string) => {
     setBusy(lineageId);
     try {
@@ -305,7 +308,10 @@ function GalleryTab() {
                   type="button"
                   className="chip"
                   disabled={busy === r.lineage_id}
-                  onClick={() => void unpublish(r.lineage_id)}
+                  onClick={() => {
+                    if (r.visibility === 'public') setConfirming(r);
+                    else void unpublish(r.lineage_id);
+                  }}
                 >
                   {r.visibility === 'public' ? 'Unpublish' : 'Resolve'}
                 </button>
@@ -314,6 +320,22 @@ function GalleryTab() {
           ))}
         </tbody>
       </table>
+      <ConfirmDialog
+        isOpen={confirming !== null}
+        title="Unpublish this project?"
+        confirmLabel="Unpublish"
+        busyLabel="Unpublishing…"
+        cancelLabel="Keep it published"
+        failure="The project could not be unpublished. Try again in a moment."
+        onConfirm={async () => {
+          if (confirming) await unpublish(confirming.lineage_id);
+          setConfirming(null);
+        }}
+        onCancel={() => setConfirming(null)}
+      >
+        “{confirming?.title || 'Untitled'}” leaves the public gallery straight
+        away, and every open report on it is marked as resolved.
+      </ConfirmDialog>
     </div>
   );
 }

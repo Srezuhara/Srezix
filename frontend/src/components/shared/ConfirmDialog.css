@@ -1,0 +1,23 @@
+/* ConfirmDialog. The frame, head and foot are RebuildModal's. */
+
+/* Above the dialog it may be opened from. */
+.confirm-backdrop { z-index: 110; }
+
+.confirm { max-width: 440px; }
+
+.confirm__body {
+  padding: var(--space-5);
+  overflow-y: auto;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.confirm__body p { margin: 0; }
+.confirm__body .confirm__error { margin-top: var(--space-3); color: var(--color-error); }
+
+.confirm__go {
+  color: #F4ECE9;
+  background: var(--color-error);
+  border: 1px solid var(--color-error);
+}
+.confirm__go:hover:not(:disabled) { background: #6F140E; }

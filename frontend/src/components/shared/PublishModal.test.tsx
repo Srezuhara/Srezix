@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { PublishModal } from './PublishModal';
 import { renderPage } from '../../test/harness';
@@ -63,7 +63,33 @@ describe('PublishModal', () => {
     unpublish.mockResolvedValue(pub() as never);
     open(pub({ published: true, this_build_is_published: true, title: 'T' }));
     await userEvent.click(screen.getByRole('button', { name: /Unpublish/ }));
+    const ask = await screen.findByRole('alertdialog', { name: 'Unpublish this project?' });
+    expect(unpublish).not.toHaveBeenCalled();
+    await userEvent.click(within(ask).getByRole('button', { name: 'Unpublish' }));
     await waitFor(() => expect(unpublish).toHaveBeenCalledWith('B1'));
+  });
+
+  it.each(['button', 'Escape'])('leaves it published when the confirmation is dismissed (%s)', async how => {
+    const onClose = vi.fn();
+    renderPage(<PublishModal isOpen onClose={onClose} buildId="B1"
+      publication={pub({ published: true, title: 'T' })} onChanged={vi.fn()} defaultTitle="T" />);
+    await userEvent.click(screen.getByRole('button', { name: /Unpublish/ }));
+    await screen.findByRole('alertdialog');
+    if (how === 'Escape') await userEvent.keyboard('{Escape}');
+    else await userEvent.click(screen.getByRole('button', { name: 'Keep it published' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(unpublish).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('says so, and stays open, when unpublishing fails', async () => {
+    unpublish.mockRejectedValue(new ApiError(500, 'x') as never);
+    const onChanged = open(pub({ published: true, title: 'T' }));
+    await userEvent.click(screen.getByRole('button', { name: /Unpublish/ }));
+    const ask = await screen.findByRole('alertdialog');
+    await userEvent.click(within(ask).getByRole('button', { name: 'Unpublish' }));
+    expect((await within(ask).findByRole('alert')).textContent).toMatch(/could not be unpublished/);
+    expect(onChanged).not.toHaveBeenCalled();
   });
 
   it('has no Unpublish when not published', () => {

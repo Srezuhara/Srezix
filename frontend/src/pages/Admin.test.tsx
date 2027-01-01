@@ -250,3 +250,37 @@ describe('Admin — integrity', () => {
     expect(within(runtime).getByText('static')).toBeInTheDocument();
   });
 });
+
+describe('Admin — gallery', () => {
+  const report = (visibility: string) => ({
+    id: 1, lineage_id: 'L1', reporter_id: 'u2', reporter_email: 'r@example.com',
+    reason: 'spam', created_at: '2026-09-17T10:00:00Z', resolved_at: null,
+    title: 'TaskFlow', visibility,
+  });
+  const openTab = async (visibility: string) => {
+    vi.spyOn(api, 'adminGalleryReports').mockResolvedValue(
+      { reports: [report(visibility)] } as never);
+    const un = vi.spyOn(api, 'adminUnpublish').mockResolvedValue(
+      { unpublished: true, reports_resolved: 1 } as never);
+    renderPage(<Admin />, { auth: asAdmin });
+    await userEvent.click(await screen.findByRole('tab', { name: /gallery/i }));
+    return un;
+  };
+
+  it('asks before unpublishing', async () => {
+    const un = await openTab('public');
+    await userEvent.click(await screen.findByRole('button', { name: 'Unpublish' }));
+    const ask = await screen.findByRole('alertdialog');
+    expect(un).not.toHaveBeenCalled();
+    await userEvent.click(within(ask).getByRole('button', { name: 'Unpublish' }));
+    await waitFor(() => expect(un).toHaveBeenCalledWith('L1'));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+  });
+
+  it('resolves a report on a project that is no longer public without asking', async () => {
+    const un = await openTab('private');
+    await userEvent.click(await screen.findByRole('button', { name: 'Resolve' }));
+    await waitFor(() => expect(un).toHaveBeenCalledWith('L1'));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+});
