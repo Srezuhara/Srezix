@@ -1571,11 +1571,14 @@ class Pipeline:
         # the user's project, and only what they asked for may change.
         if not getattr(result, "is_refine", False):
             from tools.dict_rows import fix_dict_row_index
+            from tools.required_columns import fill_required_columns
             from tools.start_tables import add_missing_table_call
             add_missing_table_call(root)
             fix_dict_row_index(root)
+            fill_required_columns(root)
 
         try:
+            from tools.required_columns import required_note
             from tools.runtime_smoke import fatal_reason, smoke_test_app
             smoke = smoke_test_app(root)
             self._last_smoke = smoke
@@ -1757,12 +1760,13 @@ class Pipeline:
             # Sent to a handler, the repair rewrites code that is right.
             failures = [p for p in failures if not re.search(
                 r"no such table|'State' object has no attribute", p.error or "")]
+        unsaved = self._unsavable_rows(root, failures)
         evidence = {
             "entry": smoke.entry,
             "routes_ok": smoke.passed,
             "routes_total": smoke.total,
         }
-        if not failures and not startup:
+        if not failures and not startup and not unsaved:
             # Positive evidence, and the first time it has been recorded
             # anywhere but the log: this app was booted and every route it
             # declares answered without a server error.
@@ -1793,7 +1797,7 @@ class Pipeline:
                 f"{probe.method} {probe.path}"
                 f"{' (all fields)' if probe.full else ''} → "
                 f"{probe.status or 'no response'}: "
-                f"{self._trim_keeping_frames(probe.error)}"
+                f"{self._add_before_frames(self._trim_keeping_frames(probe.error), required_note(root, probe.error))}"
             )
             self._smoke_runtime_errors[path] = (
                 f"{existing}\n{entry}" if existing else entry
@@ -1839,6 +1843,7 @@ class Pipeline:
                 f"called: {detail}. These fail at request time, which the import check "
                 f"cannot see."
             )
+        findings += unsaved
         outcome = VerificationOutcome.failed(
             "runtime_smoke", findings, shape="web_api",
             detail=smoke.summary(), evidence=evidence,
@@ -1909,6 +1914,28 @@ class Pipeline:
         except Exception:
             pass
         return ""
+
+    def _unsavable_rows(self, root: str, failures: list) -> list:
+        """Findings for INSERTs that omit a required column, with repairs aimed.
+
+        The probe does not always reach them: lending a book that does not
+        exist is refused before the INSERT runs. One the probe did hit is left
+        to the entry that carries its traceback.
+        """
+        from tools.required_columns import find_missing_required
+        hit = {(m.group(1).lower(), p.blame_file) for p in failures
+               if (m := re.search(r"NOT NULL constraint failed: (\w+)\.", p.error or ""))}
+        out = []
+        for m in find_missing_required(root):
+            if (m.table.lower(), m.file.split("/", 1)[-1]) in hit:
+                continue
+            out.append(str(m))
+            existing = self._smoke_runtime_errors.get(m.file, "")
+            entry = f"{m} (at {m.file.split('/', 1)[-1]}:{m.line} in {m.function})"
+            # First, so a traceback already filed keeps choosing the block.
+            self._smoke_runtime_errors[m.file] = (
+                f"{entry}\n{existing}" if existing else entry)
+        return out
 
     @staticmethod
     def _app_wide_failure(smoke) -> str:
@@ -2093,6 +2120,12 @@ class Pipeline:
             return blame, ""
 
     _RUNTIME_ERROR_CHARS = 400
+
+    @staticmethod
+    def _add_before_frames(error: str, note: str) -> str:
+        """`note` goes in front: a repair reads the frames from the very end."""
+        m = re.search(r"\s*\(at [^)]+\)\s*$", error) if note else None
+        return f"{error[:m.start()]}.{note}{m.group(0)}" if m else error + note
 
     @classmethod
     def _trim_keeping_frames(cls, error: str) -> str:
