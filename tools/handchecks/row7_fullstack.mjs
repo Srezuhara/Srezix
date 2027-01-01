@@ -23,18 +23,19 @@ import { createServer, request as httpRequest } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { extname, join, normalize } from 'node:path';
 import { createServer as netServer } from 'node:net';
 
-const require = createRequire('C:/programes/comppython/Aiautonomous/frontend/package.json');
+const require = createRequire(new URL('../../frontend/package.json', import.meta.url));
 const { chromium } = require('playwright');
 
 const PROJECT = process.argv[2];
 if (!PROJECT) { console.log('  usage: row7_fullstack.mjs <scratch copy of the build>'); process.exit(2); }
 const DIST = join(PROJECT, 'frontend', 'dist');
 if (!existsSync(join(DIST, 'index.html'))) { console.log(`  no built page at ${DIST}`); process.exit(2); }
-const PYTHON = 'C:/programes/comppython/Aiautonomous/venv/Scripts/python.exe';
+const PYTHON = fileURLToPath(new URL('../../venv/Scripts/python.exe', import.meta.url));
 
 const results = [];
 const check = (name, ok, detail = '') => {

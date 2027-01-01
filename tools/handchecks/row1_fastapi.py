@@ -33,8 +33,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools import sandbox  # noqa: E402
 
-_DEFAULT = (r"C:\programes\comppython\Aiautonomous\generated_projects"
-            r"\task_manager_2c4faa4d")
+_DEFAULT = (Path(__file__).resolve().parents[2] / "generated_projects"
+            / "task_manager_2c4faa4d")
 PROJECT = Path(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT)
 PYTHON = sys.executable
 # From the OS: a fixed port once let a leftover server answer for the wrong build.

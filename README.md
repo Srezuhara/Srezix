@@ -1,92 +1,100 @@
 # Srezix
 
-An intelligent full-stack application generator that uses AI agents to automatically design, develop, test, and deploy web applications from natural language prompts.
+**Have an idea? Get a real project to start from.**
 
-## 🚀 Features
+Describe an app in plain English. Srezix writes it, runs it, tries to repair
+what breaks, and tells you what passed and what failed. Then you download the
+code.
 
-- **Multi-Agent Pipeline:** Intent analysis, planning, architecture design, code generation
-- **Full-Stack Generation:** FastAPI backend + React frontend with Tailwind CSS
-- **Quality Assurance:** Autonomous debugging, code review, and testing
-- **Real-Time Progress:** WebSocket updates and build status tracking
-- **Project Management:** ZIP downloads, statistics, and project history
+**[Try it at srezix.vercel.app](https://srezix.vercel.app)**
 
-## 📦 Tech Stack
+[![Srezix: describe an app in plain English, get a project that has been run and checked](frontend/public/og-card.png)](https://srezix.vercel.app)
 
-**Backend:**
-- FastAPI (Python 3.10+)
-- SQLite with SQLAlchemy
-- LLM Integration (Groq API)
+## What you get
 
-**Frontend:**
-- React 19 with TypeScript
-- Tailwind CSS 4
-- React Router v7
-- Vite (build tool)
+- The full source code, as a ZIP with a clear folder structure
+- A README and a setup guide for your project
+- A report of every check: what passed, what failed, and what was not checked
+- Later versions: ask for a change, or a repair, and keep the earlier version
 
-## 🛠️ Setup
+It is a starting point, not a finished product. Not every build works, and the
+ones that do not are marked that way.
 
-### Backend Setup
+To use the live site you need an account and your own
+[Groq API key](https://console.groq.com), which has a free tier.
+
+## How it works
+
+A build goes through a pipeline of AI agents and checks:
+
+1. **Understand** the request: what kind of app it is and what it must do
+2. **Plan** the work and **design** the files
+3. **Write** the backend and the frontend
+4. **Debug**: run the files and fix what breaks
+5. **Review** the code and **test** it
+6. **Verify and repair**: start the finished app, check it, and try to fix what
+   the checks found
+7. **Document** it: the README, the setup guide and the report
+
+Generated code never runs on the server itself. Each build runs in its own
+Docker container, and the live site adds [gVisor](https://gvisor.dev) as a
+second layer of isolation.
+
+## Built with
+
+| Part | Tools |
+|---|---|
+| API and pipeline | Python 3.11, FastAPI, SQLAlchemy, Alembic, SQLite |
+| Website | React 19, TypeScript, Vite, TanStack Query |
+| AI models | Groq |
+| Running generated code | Docker, gVisor |
+| Hosting | Vercel (website), a Linux server with Caddy (API) |
+
+## Run it on your computer
+
+You need Python 3.11, Node.js, Docker (running) and a Groq API key.
+
 ```bash
-cd backend
+git clone https://github.com/Srezuhara/Srezix.git
+cd Srezix
+
+# API (http://localhost:8000)
 python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
+source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
+cp .env.example .env            # Windows: copy .env.example .env
+python start_server.py
 
-# Configure environment
-cp .env.example .env
-# Edit .env with your Groq API key
-
-# Start server
-uvicorn main:app --reload
-```
-
-### Frontend Setup
-```bash
+# Website (http://localhost:5173), in a second terminal
 cd frontend
 npm install
 npm run dev
 ```
 
-Server: `http://localhost:8000`
-Frontend: `http://localhost:5173`
+[setup.md](setup.md) has the details: creating the admin account, the settings,
+running the tests, and fixes for common problems.
 
-## 📚 Project Structure
+## Where things are
 
-## 🔑 Environment Variables
+| Folder | What is in it |
+|---|---|
+| `agents/` | The AI agents and the pipeline that runs them |
+| `api_platform/` | The API: accounts, builds, downloads, the gallery |
+| `tools/` | The sandbox, the checks and the automatic repairs |
+| `prompts/` | What the agents are told |
+| `frontend/` | The website |
+| `templates/`, `docker/` | The React starter and the container images |
+| `docs/` | Deploying and running a server |
 
-Create `.env`:
+## Security
 
-## 🔄 Build Pipeline (9 Steps)
+Please report security problems privately. [SECURITY.md](SECURITY.md) says how.
 
-1. Intent Analysis → Parse user requirements
-2. Planning → Create build roadmap
-3. Architecture → Design folder structure
-4. Backend Dev → Generate FastAPI code
-5. Frontend Dev → Generate React code
-6. Debugging → Fix import errors
-7. Review → Code quality check
-8. Testing → Generate & run pytest
-9. Documentation → README generation
+## Contributing
 
-## 📡 API Endpoints
+Bug reports and ideas are welcome in
+[Issues](https://github.com/Srezuhara/Srezix/issues).
 
-| Method | Endpoint | Purpose |
-|--------|----------|---------|
-| POST   | `/projects/` | Start new build |
-| GET    | `/projects/` | List all projects |
-| GET    | `/projects/{id}` | Project details |
-| GET    | `/jobs/{id}/status` | Build progress |
-| WS     | `/ws/jobs/{id}` | Real-time updates |
-| GET    | `/projects/{id}/download` | ZIP download |
-| GET    | `/stats` | Platform statistics |
-
-## 📝 License
+## License
 
 MIT
-
-## 🤝 Contributing
-
-Contributions welcome! Please follow the coding standards and include tests.
-
----
-

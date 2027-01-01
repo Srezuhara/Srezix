@@ -32,8 +32,8 @@ from tools import sandbox  # noqa: E402
 #: The build to check. Row 5 has been run more than once, so this is an
 #: argument: `python tools/handchecks/row5_streamlit.py <build-dir>`. The
 #: default is the build the file was written against.
-_DEFAULT = (r"C:\programes\comppython\Aiautonomous\generated_projects"
-            r"\monthly_sales_dashboard_1cc0e5bf")
+_DEFAULT = (Path(__file__).resolve().parents[2] / "generated_projects"
+            / "monthly_sales_dashboard_1cc0e5bf")
 PROJECT = Path(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT)
 PYTHON = sys.executable
 PORT = sandbox.free_port()

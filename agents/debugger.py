@@ -269,7 +269,7 @@ def _syspath_block(rel_path: str) -> str:
     That is not a theoretical contamination. Measured 2026-09-01 by
     `tools/verify_repairs.py`: `inventory_system_f3dbcc61` has a root
     `__init__.py`, so importing `tests.test_main` executed it first, put
-    `C:\...\Aiautonomous` at the front of the path, and
+    this repository's folder at the front of the path, and
     `from main import app` resolved to **the builder's own `main.py`** instead of
     the project's `backend/main.py`. Seven files, every one of them correct.
     Any generated module whose name collides with one of ours — `main`,

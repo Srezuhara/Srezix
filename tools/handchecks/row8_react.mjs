@@ -19,18 +19,19 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { extname, join, normalize } from 'node:path';
 
 // ESM resolves a bare specifier from the SCRIPT's directory, not the cwd, and
 // playwright is installed in the repo's `frontend/`. Resolving explicitly from
 // there is what lets this file live beside the other hand-checks.
-const require = createRequire('C:/programes/comppython/Aiautonomous/frontend/package.json');
+const require = createRequire(new URL('../../frontend/package.json', import.meta.url));
 const { chromium } = require('playwright');
 
 // The build to check is an argument: a hard-coded folder would quietly re-check
 // an old build. `<build>` or `<build>/frontend/dist` both work.
 const ARG = process.argv[2] ||
-  'C:/programes/comppython/Aiautonomous/generated_projects/react_tip_calculator_1b942197';
+  fileURLToPath(new URL('../../generated_projects/react_tip_calculator_1b942197', import.meta.url));
 const DIST = [join(ARG, 'frontend', 'dist'), join(ARG, 'dist'), ARG]
   .find((d) => existsSync(join(d, 'index.html')));
 if (!DIST) { console.log(`  no built index.html under ${ARG}`); process.exit(2); }

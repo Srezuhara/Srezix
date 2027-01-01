@@ -28,17 +28,18 @@
 import { spawn } from 'node:child_process';
 import { readFileSync, readdirSync, statSync, unlinkSync, existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { basename, extname, join } from 'node:path';
 import { createServer as netServer } from 'node:net';
 
-const require = createRequire('C:/programes/comppython/Aiautonomous/frontend/package.json');
+const require = createRequire(new URL('../../frontend/package.json', import.meta.url));
 const { chromium } = require('playwright');
 
 const PROJECT = process.argv[2];
 if (!PROJECT || !existsSync(PROJECT)) {
   console.log('  usage: row2_page.mjs <scratch copy of the build>'); process.exit(2);
 }
-const PYTHON = 'C:/programes/comppython/Aiautonomous/venv/Scripts/python.exe';
+const PYTHON = fileURLToPath(new URL('../../venv/Scripts/python.exe', import.meta.url));
 
 const results = [];
 const check = (name, ok, detail = '') => {

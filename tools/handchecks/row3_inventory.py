@@ -38,7 +38,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools import sandbox  # noqa: E402
 
-_DEFAULT = r"C:\programes\comppython\Aiautonomous\generated_projects"
+_DEFAULT = Path(__file__).resolve().parents[2] / "generated_projects"
 PROJECT = Path(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT)
 PYTHON = sys.executable
 _PREFERRED_PORT = 8755

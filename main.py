@@ -1,5 +1,5 @@
 """
-main.py — Rich CLI entry point for the AI App Builder.
+main.py — Rich CLI entry point for the Srezix.
 Usage:
   python main.py "Build a weather dashboard"
   python main.py "Build a todo app" --dry-run
@@ -84,7 +84,7 @@ _STEP_DISPLAY = {
 def print_header():
     console.print()
     console.print(Panel.fit(
-        "[bold blue]AI App Builder[/bold blue]\n[dim]Autonomous full-stack app generation[/dim]",
+        "[bold blue]Srezix[/bold blue]\n[dim]Autonomous full-stack app generation[/dim]",
         border_style="blue",
         padding=(1, 4),
     ))
@@ -334,7 +334,7 @@ def run_with_ui(user_prompt: str) -> None:
 def main():
     parser = argparse.ArgumentParser(
         prog="python main.py",
-        description="AI App Builder — generate full-stack apps from a prompt",
+        description="Srezix — generate full-stack apps from a prompt",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:

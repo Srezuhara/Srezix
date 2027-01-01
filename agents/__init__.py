@@ -1,4 +1,4 @@
-"""agents/ — All AI agents for the app builder."""
+"""agents/ — All of Srezix's AI agents."""
 from agents.base_agent import BaseAgent
 from agents.intent_analyzer import IntentAnalyzer
 from agents.planner import Planner

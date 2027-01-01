@@ -1,7 +1,7 @@
 """
-api_platform/ — FastAPI platform backend for AI App Builder.
+api_platform/ — FastAPI platform backend for Srezix.
 
-This package wraps the AI App Builder pipeline in a REST API,
+This package wraps the Srezix pipeline in a REST API,
 enabling multi-user access with real-time progress tracking.
 """
 # The one place the platform's version is written. `main.py` (the OpenAPI

@@ -21,7 +21,8 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-sys.path.insert(0, r"C:\programes\comppython\Aiautonomous")
+_REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_REPO))
 import config
 sys.path.insert(0, str(Path(config.OUTPUT_DIR).parent))
 
@@ -56,7 +57,7 @@ for o in outcomes:
 print()
 
 # ── the driver's own verdict, from its own code ──────────────────────────────
-sys.path.insert(0, r"C:\programes\comppython\Aiautonomous")
+sys.path.insert(0, str(_REPO))
 from run_live_matrix import verification_verdict, MANUAL_CHECKS
 passes, why = verification_verdict({"verification": outcomes})
 print(f"driver verdict: {'PASS' if passes else 'FAIL'} — {why}\n")
@@ -151,7 +152,7 @@ if LOG.is_file() and LOG.stat().st_size > 4000:
     for l in ratios[:5]:
         print(f"        {l.strip()[:150]}")
     no_leak = [l for l in text.splitlines()
-               if "Aiautonomous" in l and "generated_projects" not in l
+               if _REPO.name in l and "generated_projects" not in l
                and ("Traceback" in l or ".py\", line" in l)]
     check("no traceback names a repo file outside generated_projects",
           not no_leak, str(no_leak[:2]))

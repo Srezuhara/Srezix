@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # ── Startup ───────────────────────────────────────────
-    logger.info(f"🚀 Starting AI App Builder Platform v{__version__}")
+    logger.info(f"🚀 Starting Srezix Platform v{__version__}")
 
     # Pre-deploy hardening: under ENV=production, refuse a configuration that
     # would start and serve real users unsafely (local sandbox, insecure
@@ -127,7 +127,7 @@ _CORS_ORIGINS = _deployment.cors_origins()
 _DOCS_URL, _REDOC_URL = _deployment.docs_urls()
 
 app = FastAPI(
-    title="AI App Builder Platform",
+    title="Srezix Platform",
     description=(
         "Build full-stack applications from a single prompt.\n\n"
         "Every build is verified by executing it, and ships a report of what "
@@ -206,7 +206,7 @@ async def root():
     quota or queue — those moved to the admin-only GET /admin/health (Phase 28).
     """
     return {
-        "service": "AI App Builder Platform",
+        "service": "Srezix Platform",
         "status":  "running",
         "timestamp": utcnow().isoformat(),
         "endpoints": {"docs": "/docs", "health": "/health", "auth": "/auth"},

@@ -1,5 +1,5 @@
 """
-start_server.py — Safe uvicorn launcher for AI App Builder
+start_server.py — Safe uvicorn launcher for Srezix
 ===========================================================
 
 Problem: running `uvicorn api_platform.main:app --reload` watches ALL
@@ -45,7 +45,7 @@ if hasattr(sys.stderr, 'reconfigure'):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Start the AI App Builder API server")
+    parser = argparse.ArgumentParser(description="Start the Srezix API server")
     parser.add_argument("--host",      default="0.0.0.0",  help="Bind host")
     parser.add_argument("--port",      default=8000, type=int, help="Bind port")
     parser.add_argument("--no-reload", action="store_true",  help="Disable auto-reload")
@@ -113,7 +113,7 @@ def main():
 
     print(f"""
 +------------------------------------------------------+
-|         AI App Builder Platform — Starting           |
+|                  Srezix — Starting                   |
 +------------------------------------------------------+
 |  Host:    {args.host:<43}|
 |  Port:    {args.port:<43}|

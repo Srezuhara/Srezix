@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Python 3.10+
+- Python 3.11 (what the live server runs)
 - Node.js 18+
 - Git
 - Groq API key (free at https://console.groq.com)
@@ -16,8 +16,8 @@
 ## Step 1: Clone Repository
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/ai-app-builder.git
-cd ai-app-builder
+git clone https://github.com/Srezuhara/Srezix.git
+cd Srezix
 ```
 
 ## Step 2: Backend Setup
@@ -34,7 +34,7 @@ pip install -r requirements.txt
 
 # Create .env file
 cat > .env << EOF
-GROQ_API_KEY=sk_...your_key...
+GROQ_API_KEY=gsk_...your_key...
 LLM_PROVIDER=groq
 OUTPUT_DIR=generated_projects
 EOF
@@ -154,11 +154,12 @@ E2E_LIVE_BUILD=1 npm run test:e2e
 # Frontend
 cd frontend
 npm run build          # output: frontend/dist/
-
-# Backend (serves the built frontend from the same origin)
-pip install gunicorn
-gunicorn api_platform.main:app -k uvicorn.workers.UvicornWorker -w 4 -b 0.0.0.0:8000
 ```
+
+Run the API as **one process**: the build queue and the sign-in limits live in
+its memory. To put it on a server, follow
+[docs/DEPLOY_VERCEL.md](docs/DEPLOY_VERCEL.md) and
+[docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## 🐛 Troubleshooting
 
@@ -170,7 +171,7 @@ gunicorn api_platform.main:app -k uvicorn.workers.UvicornWorker -w 4 -b 0.0.0.0:
 | CORS errors | Shouldn't happen in dev — the Vite proxy makes requests same-origin. If you bypassed the proxy, check `allow_origins` in `api_platform/main.py`. |
 | `/stats` shows a blank page in dev | The proxy must bypass HTML navigations for SPA-colliding paths; see `SPA_ROUTE_PREFIXES` in `frontend/vite.config.ts`. |
 | npm install fails | Delete `node_modules` and `package-lock.json`, retry. |
-| `pip-audit` reports CVEs | Check whether the package is actually imported. `chromadb` and `langchain` are declared in requirements.txt but never used, and they pull in torch / pillow / nltk / gitpython. Every request-path package is clean. |
+| `pip-audit` reports `chromadb` or `orjson` | Known, with no fixed release yet. Srezix uses `chromadb` as a local library only and never runs its server, which is where most of those flaws are. |
 | E2E fails with connection errors | The backend is not running. See "Running Tests" above. |
 
 ## 🔗 Useful Links

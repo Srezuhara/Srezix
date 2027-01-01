@@ -1,21 +1,37 @@
-# Security review 2026-12-15 (F9): weekly dependency update PRs.
+# Dependency updates: one grouped PR per area for small updates, so they do not
+# pile up. Big version jumps are skipped here and done by hand, because each
+# one needs the builds tested with it.
 # Nothing here merges on its own; each PR is reviewed and tested like any change.
 version: 2
 updates:
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
+      interval: "monthly"
+    open-pull-requests-limit: 2
+    # requirements.txt holds minimum versions; requirements.lock holds the real
+    # ones. Raising a minimum that already allows the new version does nothing.
+    versioning-strategy: "increase-if-necessary"
+    groups:
+      python:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "npm"
     directory: "/frontend"
     schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
+      interval: "monthly"
+    open-pull-requests-limit: 2
     groups:
+      website:
+        dependency-type: "production"
       dev-tooling:
         dependency-type: "development"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   # The sandbox-web image's React scaffold. Its packages only run `vite build`
   # inside a container with no network, but a bump changes every React build:
@@ -24,14 +40,28 @@ updates:
     directory: "/docker/sandbox-web"
     schedule:
       interval: "monthly"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 1
+    groups:
+      react-scaffold:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
+  # The API must stay on the same Python as the sandbox (3.11), so only its
+  # patch releases are offered.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "monthly"
+    ignore:
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
+    groups:
+      actions:
+        patterns: ["*"]

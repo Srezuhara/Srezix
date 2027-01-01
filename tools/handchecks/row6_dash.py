@@ -36,7 +36,8 @@ from tools import sandbox  # noqa: E402
 from tools.build_shape import detect_shapes  # noqa: E402
 from tools.runtime_smoke import _module_name_for  # noqa: E402
 
-_DEFAULT = r"C:\programes\comppython\Aiautonomous\generated_projects\city_temp_explorer_0fa68934"
+_DEFAULT = (Path(__file__).resolve().parents[2] / "generated_projects"
+            / "city_temp_explorer_0fa68934")
 PROJECT = Path(sys.argv[1] if len(sys.argv) > 1 else _DEFAULT).resolve()
 PYTHON = sys.executable
 PORT = sandbox.free_port()
