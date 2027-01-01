@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 
 
 class BaseAgent:
+    #: The user's own words; set by `Pipeline.run` on the agents that decide
+    #: what fields exist. Empty everywhere else. See `tools/original_request.py`.
+    original_request: str = ""
+
     def __init__(self, name: str, system_prompt: str):
         self.name          = name
         self.system_prompt = system_prompt

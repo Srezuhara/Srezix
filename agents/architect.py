@@ -27,6 +27,7 @@ from agents.base_agent import BaseAgent
 from tools.file_writer import create_folder, create_file
 from tools.code_introspect import shadows_installed_package
 from tools.db_owner import OWNER_NAMES
+from tools.original_request import request_section
 
 logger = logging.getLogger(__name__)
 
@@ -212,7 +213,7 @@ class Architect(BaseAgent):
 Design the complete folder and file structure for this project:
 
 APP SPEC:
-{json.dumps(intent, indent=2)}
+{json.dumps(intent, indent=2)}{request_section(self.original_request)}
 
 BUILD PLAN:
 {json.dumps(steps, indent=2)}

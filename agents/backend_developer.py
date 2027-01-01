@@ -29,6 +29,7 @@ from tools.code_introspect import analyze_file, find_phantom_imports
 from tools.db_owner import (OWNER_NAMES, connection_contract, database_module,
                             sqlalchemy_tables)
 from tools.interface_outline import context_for
+from tools.original_request import request_section
 from tools.repair_guard import accept_python_reply, accept_rescan
 
 logger = logging.getLogger(__name__)
@@ -285,7 +286,7 @@ FILE: {path}
 PURPOSE: {file_info.get('description', 'database schema')}
 
 APP SPEC:
-{json.dumps(intent, indent=2)[:900]}
+{json.dumps(intent, indent=2)[:900]}{request_section(self.original_request)}
 
 THE PYTHON DATA LAYER THIS SCHEMA MUST MATCH:
 {model_context if model_context else "(no models generated)"}
@@ -831,7 +832,7 @@ Return ONLY the complete corrected Python code. No markdown, no explanation."""
 Generate the complete Python code for this file.
 
 APP SPEC:
-{json.dumps(intent, indent=2)}
+{json.dumps(intent, indent=2)}{request_section(self.original_request)}
 
 FILE TO WRITE:
 Path: {file_path}

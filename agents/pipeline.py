@@ -4121,6 +4121,12 @@ class Pipeline:
 
         result = BuildResult(user_prompt=user_prompt, build_id=self.build_id)
 
+        # The spec these three work from is a summary, and it drops most of the
+        # fields the user named. An attribute rather than an argument: `run` of
+        # a refine never sets it, so its prompts are unchanged.
+        for agent in (self.architect, self.backend_developer, self.frontend_generator):
+            agent.original_request = user_prompt
+
         # ── Step definitions ──────────────────────────────────────────────────
         steps_def = [
             (1, "intent_analyzer",

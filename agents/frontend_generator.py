@@ -20,6 +20,7 @@ from agents.base_agent import BaseAgent
 from tools.file_writer import create_file, read_file
 from tools.code_introspect import find_dangling_js_imports, repair_js_import_paths
 from tools.interface_outline import context_for
+from tools.original_request import request_section
 
 logger = logging.getLogger(__name__)
 
@@ -530,7 +531,7 @@ It is imported as `{spec}` by {Path(importer).name}, but the file was never
 created. Write it so that import resolves and the app builds.
 
 APP SPEC:
-{json.dumps(intent, indent=2)[:900]}
+{json.dumps(intent, indent=2)[:900]}{request_section(self.original_request)}
 
 THE FILE THAT IMPORTS IT:
 {importer_code}
@@ -605,7 +606,7 @@ Return ONLY the raw code. No markdown, no explanation."""
 Generate the complete {lang_hint} code for this file.
 
 APP SPEC:
-{json.dumps(intent, indent=2)}
+{json.dumps(intent, indent=2)}{request_section(self.original_request)}
 
 FILE TO WRITE:
 Path: {file_path}
