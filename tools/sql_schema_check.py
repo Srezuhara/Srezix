@@ -275,7 +275,7 @@ def _check_select(sql: str, schema: dict, file: str, issues: list,
                     columns.setdefault(table, set()).add(col)
                 if table and table in schema and col not in schema[table]:
                     issues.append(SchemaIssue(table, col, file, tuple(sorted(schema[table]))))
-            elif single and re.fullmatch(r"\w+", expr):
+            elif single and re.fullmatch(r"[^\W\d]\w*", expr):  # `SELECT 1` is no column
                 if expr.lower() in _NOT_A_COLUMN:
                     continue
                 table = next(iter(set(aliases.values())))
