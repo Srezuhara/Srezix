@@ -93,8 +93,8 @@ def directory_bytes(path: str | Path | None) -> int:
     """
     The size of a build's output directory, everything included.
 
-    `node_modules` counts: it is on the disk whether or not it is interesting,
-    and a React build is mostly that. Never raises — a size that cannot be
+    Whatever is on the disk counts, `node_modules` too, which is why a finished
+    build goes through `drop_installed_packages` first. Never raises — a size that cannot be
     measured is reported as 0 rather than failing the build that produced it.
     """
     if not path:
@@ -114,6 +114,50 @@ def directory_bytes(path: str | Path | None) -> int:
         logger.warning(f"🗂️  Could not measure {root}: {e}")
         return 0
     return total
+
+
+def drop_installed_packages(path: str | Path | None) -> int:
+    """
+    Remove the npm packages a build's checks installed. Returns bytes freed.
+
+    They are about 55 MB in every React build, whose own files are under 1 MB,
+    and they counted toward the owner's quota: an account was refused new
+    builds at around its tenth React project. Nothing needs them once a build
+    has finished: the ZIP, a refine and a remix all leave `node_modules` out,
+    and `FrontendDebugger` installs it again when it is missing.
+
+    Only a real folder beside a `package.json`, in a build strictly inside
+    OUTPUT_DIR: the website's own packages can never match. Links are neither
+    followed nor removed. Never raises, because failing to tidy up must not
+    fail a build that works.
+    """
+    if not path:
+        return 0
+    freed = 0
+    try:
+        import config
+        root = Path(path)
+        if root.is_symlink() or not root.is_dir():
+            return 0
+        root = root.resolve()
+        if Path(config.OUTPUT_DIR).resolve() not in root.parents:
+            return 0
+        for folder, dirs, files in os.walk(root, followlinks=False):
+            if "node_modules" not in dirs:
+                continue
+            dirs.remove("node_modules")
+            packages = Path(folder) / "node_modules"
+            if packages.is_symlink() or "package.json" not in files:
+                continue
+            size = directory_bytes(packages)
+            shutil.rmtree(packages, ignore_errors=True)
+            freed += size - directory_bytes(packages)
+    except Exception as e:
+        logger.warning(f"🗂️  Could not remove installed packages in {path}: {e}")
+    if freed:
+        logger.info(f"🗂️  {Path(path).name}: removed {freed / 1048576:.0f} MB of "
+                    f"installed packages")
+    return freed
 
 
 def forget_project_memory(project_id: str | None, owner_id: str | None,

@@ -508,15 +508,17 @@ def _record_disk_usage(build_id: str, output_path: Optional[str]) -> int:
     Measured HERE, at the end of the build, because the per-account quota is
     consulted on the path that queues work — where walking a few dozen
     directories per request is exactly the cost an abuse control is meant to
-    avoid. The `files` table cannot stand in for it: it skips `node_modules`
-    and stops at 500 entries, so a React build would be recorded as a fraction
-    of its real size.
+    avoid. The `files` table cannot stand in for it: it stops at 500 entries.
+
+    The packages the checks installed are removed first, so they neither fill
+    the disk nor count toward the owner's quota.
 
     Best-effort, like `_record_project_files`: a build that produced working
     code is not failed because measuring it went wrong.
     """
     try:
-        from api_platform.retention import directory_bytes
+        from api_platform.retention import directory_bytes, drop_installed_packages
+        drop_installed_packages(output_path)
         size = directory_bytes(output_path)
         update_project(build_id, disk_bytes=size)
         return size

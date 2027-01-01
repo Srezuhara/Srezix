@@ -88,13 +88,15 @@ def sweep_interrupted_builds() -> int:
     # Record the folder now (found by the build-id suffix) and measure it.
     try:
         from api_platform.database import get_project, update_project
-        from api_platform.retention import directory_bytes, find_build_dir
+        from api_platform.retention import (directory_bytes, drop_installed_packages,
+                                            find_build_dir)
         for bid in ids:
             row = get_project(bid) or {}
             if row.get("output_path"):
                 continue
             found = find_build_dir(bid)
             if found:
+                drop_installed_packages(found)
                 update_project(bid, output_path=found,
                                disk_bytes=directory_bytes(found))
     except Exception as e:
