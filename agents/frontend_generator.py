@@ -179,8 +179,28 @@ class FrontendGenerator(BaseAgent):
         self._drop_double_saves(root)
         # After it: a handler that no longer saves may be a plain refresh now.
         self._join_lost_refreshes(root)
+        self._hand_lists_over(root)
 
         return written
+
+    def _hand_lists_over(self, root: str) -> list[str]:
+        """
+        Give a component the object it reads, not the bare list inside it.
+
+        `tools.list_props`: no LLM, only an unambiguous shape. Never raises.
+        """
+        try:
+            import config
+            from tools.list_props import repair_list_props
+            done = repair_list_props(
+                Path(config.OUTPUT_DIR) / root,
+                lambda rel, text: create_file(f"{root}/{rel}", text))
+            for line in done:
+                logger.info(f"  \U0001f4cb {line}")
+            return done
+        except Exception as e:
+            logger.warning(f"  List hand-over check skipped: {e}")
+            return []
 
     def _join_lost_refreshes(self, root: str) -> list[str]:
         """

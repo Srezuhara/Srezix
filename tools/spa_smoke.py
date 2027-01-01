@@ -282,13 +282,37 @@ def submit_once(page):
         if len(sent) == 1 and saved and hidden:
             page.wait_for_timeout(1500)
             after = look(page)
+            answers = []
+            # A named function: Playwright cannot take a built-in method.
+            def on_reload(r):
+                answers.append(r)
+            page.on("response", on_reload)
             page.reload(wait_until="networkidle", timeout=15000)
             page.wait_for_timeout(800)
             again = look(page)
+            page.remove_listener("response", on_reload)
             if before["view"] == after["view"] == again["view"]:
                 result["submitted"]["late"] = [
                     t for t in hidden
                     if t not in after["text"] and t in again["text"]]
+            # Fetched by this very page and shown nowhere on it. Headings may
+            # change with the first item, and a save can take the page down, so
+            # the view is the same when its address and its form are back.
+            if (before["view"].split("|")[0] == again["view"].split("|")[0]
+                    and page.locator("form:visible").count() and len(hidden) == len(typed)):
+                seen = page.evaluate("""() => document.body.innerText + ' ' +
+                    [...document.querySelectorAll('input,textarea')]
+                        .map(e => e.value).join(' ')""").lower()
+                result["submitted"]["shown_checked"] = True
+                if not any(t.lower() in seen for t in hidden):
+                    for r in answers:
+                        if r.request.method == "GET" and "/api" in r.url and r.ok:
+                            body = r.text()
+                            if all(t in body for t in hidden):
+                                result["submitted"]["never"] = {
+                                    "from": urllib.parse.urlsplit(r.url).path,
+                                    "page": again["text"][:300]}
+                                break
         return
     result["submitted"] = {"posts": []}
 
@@ -359,7 +383,7 @@ try:
         try:
             submit_once(page)
         except Exception as e:
-            result["submitted"] = {"error": str(e)[:200]}
+            result.setdefault("submitted", {})["error"] = str(e)[:200]
         browser.close()
 except Exception as e:
     result["error"] = "the browser could not load the page: %s: %s" % (type(e).__name__, e)
@@ -479,7 +503,11 @@ def comparable_with(parent_record, outcomes):
         for o in parent:
             if not isinstance(o, dict):
                 o = o.to_dict()
-            if o.get("check") == CHECK and (o.get("evidence") or {}).get("submit_checked"):
+            was = (o.get("evidence") or {}) if o.get("check") == CHECK else {}
+            # The never-shown check is newer (2027-01-01) and has its own mark.
+            if was.get("submit_checked") and (
+                    was.get("shown_checked")
+                    or not any(x["evidence"].get("never_shown") for x in ours)):
                 return outcomes
         return [dict(o, status="verified") if o in ours else o for o in outcomes]
     except Exception:
@@ -557,7 +585,16 @@ def _judge(payload: dict, frontend: str, shape: str) -> VerificationOutcome:
             f"an item saved with the form (`POST {posts[0] if posts else ''}`) "
             f"does not appear until the page is reloaded: the list is not "
             f"loaded again after a save")
+    never = (payload.get("submitted") or {}).get("never")
+    if never:
+        from_submit.append(
+            f"an item saved with the form (`POST {posts[0] if posts else ''}`) "
+            f"never appears on the page, although the page receives it from "
+            f"`GET {never.get('from', '')}`: the list is not handed on in the form "
+            f"the component that shows it reads")
     evidence["submit_checked"] = "submitted" in payload
+    evidence["shown_checked"] = bool((payload.get("submitted") or {}).get("shown_checked"))
+    evidence["never_shown"] = bool(never)
     findings += from_submit
 
     page = payload.get("page") or {}
