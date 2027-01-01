@@ -244,8 +244,37 @@ _BAD_CHOICE = re.compile(
     r"invalid choice: '(?P<value>[^']*)' \(choose from (?P<choices>[^)]*)\)"
     r"|'(?P<cvalue>[^']*)' is not one of (?P<cchoices>[^.\n]*)", re.I)
 
+#: Current typer checks values with pydantic, which names the ARGUMENT and never
+#: quotes the value: "Invalid value for '--amount' / '-a': Input should be a
+#: valid number, unable to parse string as a number".
+_BAD_NAMED = re.compile(
+    r"Invalid value for (?P<names>'[^']+'(?: / '[^']+')*): "
+    r"Input should be a valid (?P<ctype>integer|number|decimal)\b", re.I)
+_NUMBER = re.compile(r"-?\d+(\.\d+)?")
 
-def _retype(argl: list, out: str, err: str, counter: list) -> tuple | None:
+
+def _unboxed(text: str) -> str:
+    """rich's error box as one line: the box breaks a message anywhere."""
+    return " ".join(re.sub(r"[│╭╮╰╯┌┐└┘─]", " ", text or "").split())
+
+
+def _named_slot(names: list, argl: list, positionals: list) -> int | None:
+    """Where in `argl` the value of the argument typer named is, if known.
+
+    `argl` ends with one value per positional, in order."""
+    for name in names:
+        if name.startswith("-"):
+            if name in argl and argl.index(name) + 1 < len(argl) - len(positionals):
+                return argl.index(name) + 1
+            continue
+        same = [i for i, p in enumerate(positionals) if p.lower() == name.lower()]
+        if len(same) == 1:
+            return len(argl) - len(positionals) + same[0]
+    return None
+
+
+def _retype(argl: list, out: str, err: str, counter: list,
+            positionals: list = ()) -> tuple | None:
     """
     `(new_argl, note)` when the tool refused one of our values FOR ITS TYPE and
     said what it wanted, else None.
@@ -285,6 +314,18 @@ def _retype(argl: list, out: str, err: str, counter: list) -> tuple | None:
         new = list(argl)
         new[new.index(value)] = replacement
         return new, f"{value!r} -> {replacement!r} (the tool asked for {kind})"
+    m = _BAD_NAMED.search(_unboxed(text))
+    if m:
+        at = _named_slot(re.findall(r"'([^']+)'", m.group("names")), argl,
+                         list(positionals))
+        # A number that was refused was refused for something else.
+        if at is None or _NUMBER.fullmatch(argl[at]):
+            return None
+        kind = m.group("ctype").lower()
+        counter[0] += 1
+        new = list(argl)
+        new[at] = str(counter[0]) if kind == "integer" else f"{counter[0]}.5"
+        return new, f"{argl[at]!r} -> {new[at]!r} (the tool asked for {kind})"
     return None
 
 
@@ -488,8 +529,37 @@ def _arg_help(text: str, name: str) -> str:
 
 
 #: A row of rich-click/typer's "Arguments" box: `│ *    n      <int>  [required] │`.
-_RICH_ARG_BOX = re.compile(r"─\s*Arguments\s*─+[^\n]*\n(.*?)\n\s*╰", re.S)
+_RICH_ARG_BOX = re.compile(r"─\s*Arguments\s*─+[^\n]*\n(.*?)\n\s*[╰└]", re.S)
 _RICH_ARG_ROW = re.compile(r"^\s*│\s*\*?\s*([A-Za-z_][\w-]*)\s", re.M)
+
+_RICH_CMD_BOX = re.compile(r"─\s*Commands\s*─+[^\n]*\n(.*?)\n\s*[╰└]", re.S)
+# One space after the border: a wrapped description is indented further.
+_RICH_CMD_ROW = re.compile(r"^\s*│ ([A-Za-z][\w-]*)(?=\s{2,}|\s*│)", re.M)
+# `│ *  --amount  -a  <float>  [required] │`: the star marks a required one.
+# An older typer prints the type as `FLOAT`, and a choice as `[add|sub]`.
+_RICH_REQUIRED = re.compile(
+    r"^\s*│\s*\*\s+((?:-{1,2}[A-Za-z][\w-]*[\s,/]+)+)"
+    r"(<[^>\n]+>|\[[^\]\s]*\|[^\]\n]*\]|[A-Z][A-Z0-9_]*(?=\s))?", re.M)
+
+
+def _rich_commands(text: str) -> list:
+    """Subcommand names listed in a rich "Commands" box."""
+    m = _RICH_CMD_BOX.search(text or "")
+    return _RICH_CMD_ROW.findall(m.group(1)) if m else []
+
+
+def _rich_required(text: str) -> list:
+    """`(flag, metavar)` for each option a rich "Options" box stars.
+
+    The usage line says only `[OPTIONS]`, so without this a working tool was
+    run with no arguments and reported as failing."""
+    out = []
+    for names, kind in _RICH_REQUIRED.findall(text or ""):
+        flags = re.findall(r"--?[A-Za-z][\w-]*", names)
+        flag = next((f for f in flags if f.startswith("--")), flags[0])
+        kind = kind.strip("<>")
+        out.append((flag, None if kind in ("", "bool") else kind))
+    return out
 
 
 def _rich_arguments(text: str) -> set:
@@ -610,7 +680,8 @@ def _required_options(help_text: str) -> list:
     usage = _usage_of(help_text)
     required = _walk_usage(usage)[1] if usage else []
     seen = {f for f, _ in required}
-    return required + [(f, m) for f, m in _click_required(help_text)
+    return required + [(f, m) for f, m in (_click_required(help_text)
+                                           or _rich_required(help_text))
                        if f not in seen]
 
 
@@ -707,7 +778,7 @@ def _parse_help(text: str) -> tuple[list[str], list[str]]:
                     break
 
     if not subcommands:
-        subcommands = _click_commands(text)
+        subcommands = _click_commands(text) or _rich_commands(text)
 
     return positionals, subcommands
 
@@ -1069,7 +1140,7 @@ def _probe_invocation(argv, sub, sub_help, run_dir, sandbox,
     for _ in range(len(argl)):
         if not _refused(code, out, err):
             break
-        fix = _retype(argl, out, err, counter)
+        fix = _retype(argl, out, err, counter, positionals)
         if fix is None:
             break
         argl, note = fix
