@@ -2395,6 +2395,76 @@ Return ONLY the complete rewritten Python code. No markdown, no explanation."""
             "fix — the correct field name is here):\n" + body
         )
 
+    # Errors about what a value holds. The answer is in the module it came from.
+    _VALUE_ERROR_RE = re.compile(
+        r"^(ValueError|KeyError|TypeError|AttributeError|IndexError)\b", re.MULTILINE)
+    _MAX_IMPORTED_CHARS = 4000
+    _MAX_LITERAL_CHARS  = 500
+
+    def _imported_sources(self, file_path: str, error_text: str) -> str:
+        """
+        The source of the project modules `file_path` imports, for a value error.
+
+        On 2027-01-01 a dashboard demanded a `date` column of a loader that
+        returns `month`. Every repair saw the dashboard and the message, never
+        the loader, so none could know the real name.
+
+        Functions come before data, and a long literal is cut: its first rows
+        already carry the names. Bounded, because it rides every retry.
+        """
+        if not self._VALUE_ERROR_RE.search(error_text or ""):
+            return ""
+        parts = Path(file_path).parts
+        if len(parts) < 2:
+            return ""
+        out  = Path(config.OUTPUT_DIR)
+        root = out / parts[0]
+        try:
+            tree = ast.parse(read_file(file_path))
+        except Exception:
+            return ""
+        names: list = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                names.append(node.module)
+            elif isinstance(node, ast.Import):
+                names += [a.name for a in node.names]
+
+        blocks, left = [], self._MAX_IMPORTED_CHARS
+        for name in dict.fromkeys(names):
+            tail = Path(*name.split(".")).with_suffix(".py")
+            path = next((d / tail for d in ((out / file_path).parent, root)
+                         if (d / tail).is_file()), None)
+            if path is None or path == out / file_path:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+                body = ast.parse(text).body
+            except Exception:
+                continue
+            kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            kept: dict = {}
+            for node in sorted(body, key=lambda n: not isinstance(n, kinds)):
+                if not isinstance(node, kinds + (ast.Assign, ast.AnnAssign)):
+                    continue
+                part = ast.get_source_segment(text, node) or ""
+                if not isinstance(node, kinds) and len(part) > self._MAX_LITERAL_CHARS:
+                    part = part[:self._MAX_LITERAL_CHARS] + "\n# ...(more of the same, cut)"
+                if part and len(part) <= left:
+                    kept[node.lineno] = part
+                    left -= len(part)
+            if kept:
+                rel = path.relative_to(out).as_posix()
+                blocks.append(f"# {rel}\n" + "\n\n".join(kept[k] for k in sorted(kept)))
+        if not blocks:
+            return ""
+        return (
+            "WHAT THIS FILE IMPORTS (this is what those modules really return):\n"
+            + "\n\n".join(blocks)
+            + "\n\nIf the file expects a name, key or column these do not have, use "
+              "the one they do have. Never invent data to satisfy a check."
+        )
+
     def _scan_project_structure(self, file_path: str) -> str:
         parts       = Path(file_path).parts
         if not parts:
@@ -3940,7 +4010,8 @@ Return ONLY the new definitions."""
         # import error — the file alone does not show what it is calling into.
         project_map  = (
             self._scan_project_structure(file_path)
-            if (import_error or runtime) else ""
+            if (import_error or runtime)
+            else self._imported_sources(file_path, error_text)
         )
         problem      = "an import error" if import_error else "an error"
 
